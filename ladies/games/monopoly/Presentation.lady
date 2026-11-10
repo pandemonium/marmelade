@@ -1,0 +1,367 @@
+use Stdlib.
+
+use Domain.
+use Domain.Board.
+
+
+property_name :: Property_Id -> Text := λdeed.
+  perhaps "egendomen" Property.name (Board.property_at deed)
+
+witness Display Player_Name :=
+  { display := λ(Player_Name name). name }
+
+npc_strategy_text :: Npc_Strategy -> Text := λstrategy.
+  deconstruct strategy into
+    Cautious_Npc -> "försiktig"
+  | Balanced_Npc -> "balanserad"
+  | Bold_Npc -> "djärv"
+
+witness Display Npc_Strategy :=
+  { display := npc_strategy_text }
+
+space_text :: Space -> Text := λspace.
+  deconstruct space into
+    Go -> "GÅ"
+  | Property_Space property -> Property.name property
+  | Community_Chest -> "Allmänning"
+  | Chance -> "Chans"
+  | Income_Tax -> "Inkomstskatt"
+  | Luxury_Tax -> "Lyxskatt"
+  | Jail_Visit -> "Fängelse / på besök"
+  | Free_Parking -> "Fri parkering"
+  | Go_To_Jail -> "Gå i fängelse"
+
+witness Display Space :=
+  { display := space_text }
+
+position_name :: Int -> Text := λposition.
+  perhaps "okänd ruta" space_text (Board.space_at position)
+
+colour_group_name :: Colour_Group -> Text := λgroup.
+  deconstruct group into
+    Brown -> "den bruna gruppen"
+  | Light_Blue -> "den ljusblå gruppen"
+  | Pink -> "den rosa gruppen"
+  | Orange -> "den orange gruppen"
+  | Red_Group -> "den röda gruppen"
+  | Yellow_Group -> "den gula gruppen"
+  | Green_Group -> "den gröna gruppen"
+  | Dark_Blue -> "den mörkblå gruppen"
+
+card_text :: Card_Kind -> Text := λkind.
+  deconstruct kind into
+    Advance_To_Go_Card -> "Fortsätt till GÅ och inkassera 200 kr."
+  | Advance_To_Norrmalmstorg_Card -> "Fortsätt till Norrmalmstorg."
+  | Advance_To_Stureplan_Card -> "Fortsätt till Stureplan."
+  | Advance_To_Eriksgatan_Card -> "Fortsätt till S:t Eriksgatan."
+  | Advance_To_Nearest_Station_Card -> "Fortsätt till närmaste station. Betala dubbel hyra om den är ägd."
+  | Advance_To_Nearest_Utility_Card -> "Fortsätt till närmaste verk. Slå tärningarna och betala tio gånger summan om det är ägt."
+  | Move_Back_Three_Card -> "Gå tillbaka tre steg."
+  | Go_To_Jail_Card_Kind -> "Gå direkt i fängelse. Passera inte GÅ."
+  | Bank_Dividend_Card -> "Banken betalar dig 50 kr i utdelning."
+  | Chance_School_Fee_Card -> "Betala 150 kr i skolavgift."
+  | Speeding_Fine_Card -> "Betala 15 kr i fortkörningsböter."
+  | Chance_Repairs_Card -> "Reparationer: 25 kr per hus, 100 kr per hotell."
+  | Crossword_Prize_Card -> "Du har vunnit en korsordstävling. Inkassera 100 kr."
+  | Pay_Each_Player_Card -> "Betala varje spelare 50 kr."
+  | Escape_Jail_Card -> "Du slipper ut ur fängelset."
+  | Bank_Error_Card -> "Bankfel till din fördel. Inkassera 200 kr."
+  | Doctor_Fee_Card -> "Betala 50 kr i läkararvode."
+  | Stock_Sale_Card -> "Försäljning av aktier. Inkassera 50 kr."
+  | Holiday_Fund_Card -> "Semesterfonden förfaller. Inkassera 100 kr."
+  | Tax_Refund_Card -> "Skatteåterbäring. Inkassera 20 kr."
+  | Birthday_Card -> "Det är din födelsedag: inkassera 10 kr från varje spelare."
+  | Life_Insurance_Card -> "Livförsäkringen förfaller. Inkassera 100 kr."
+  | Hospital_Fee_Card -> "Betala 100 kr i sjukhusavgift."
+  | Community_School_Fee_Card -> "Betala 50 kr i skolavgift."
+  | Consultancy_Fee_Card -> "Inkassera 25 kr i konsultarvode."
+  | Community_Repairs_Card -> "Gatureparationer: 40 kr per hus, 115 kr per hotell."
+  | Beauty_Contest_Card -> "Andra pris i en skönhetstävling. Inkassera 10 kr."
+  | Inheritance_Card -> "Du ärver 100 kr."
+
+witness Display Card_Kind :=
+  { display := card_text }
+
+input_error_text :: Input_Error -> Text := λproblem.
+  deconstruct problem into
+    Unknown_Key key -> "Okänt kommando: `key`."
+  | Invalid_Amount -> "Ogiltigt belopp."
+  | Unsupported_Key -> "Den tangenten kan inte användas här."
+
+witness Display Input_Error :=
+  { display := input_error_text }
+
+card_source_name :: Card_Source -> Text := λsource.
+  deconstruct source into
+    Chance_Deck -> "Chans"
+  | Community_Deck -> "Allmänning"
+
+trade_error_text :: Trade_Error -> Text := λproblem.
+  deconstruct problem into
+    Trade_With_Self -> "Du kan inte byta med dig själv."
+  | Trade_Player_Missing _ -> "Spelaren finns inte."
+  | Trade_Player_Bankrupt name -> "`name` har gått i konkurs och kan inte byta."
+  | Trade_Empty -> "Bytesförslaget är tomt."
+  | Trade_Negative_Cash -> "Ett bytesbelopp kan inte vara negativt."
+  | Trade_Insufficient_Cash name missing -> "`name` saknar `missing` kr för bytet."
+  | Trade_Title_Not_Owned name deed -> "`name` äger inte `property_name deed`."
+  | Trade_Duplicate_Title deed -> "`property_name deed` förekommer två gånger i bytet."
+  | Trade_Buildings_In_Group group -> "Sälj byggnaderna i `colour_group_name group` innan någon lagfart i gruppen byts."
+  | Trade_Escape_Card_Missing name source -> "`name` har inget frikort från `card_source_name source`."
+
+
+die_glyph :: Int -> Text := λvalue.
+  deconstruct value into
+    1 -> "⚀"
+  | 2 -> "⚁"
+  | 3 -> "⚂"
+  | 4 -> "⚃"
+  | 5 -> "⚄"
+  | 6 -> "⚅"
+  | otherwise -> "?"
+
+dice_text :: Dice -> Text := λdice.
+  "`Dice.total dice`  `die_glyph dice.First` `die_glyph dice.Second`"
+
+Die_Face_Lines ::=
+  { Die_Top    :: Text
+    Die_Middle :: Text
+    Die_Bottom :: Text
+  }
+
+die_face_lines :: Int -> Die_Face_Lines := λvalue.
+  deconstruct value into
+    1 -> { Die_Top := "     "; Die_Middle := "  ●  "; Die_Bottom := "     " }
+  | 2 -> { Die_Top := "●    "; Die_Middle := "     "; Die_Bottom := "    ●" }
+  | 3 -> { Die_Top := "●    "; Die_Middle := "  ●  "; Die_Bottom := "    ●" }
+  | 4 -> { Die_Top := "●   ●"; Die_Middle := "     "; Die_Bottom := "●   ●" }
+  | 5 -> { Die_Top := "●   ●"; Die_Middle := "  ●  "; Die_Bottom := "●   ●" }
+  | 6 -> { Die_Top := "●   ●"; Die_Middle := "●   ●"; Die_Bottom := "●   ●" }
+  | otherwise -> { Die_Top := "     "; Die_Middle := "  ?  "; Die_Bottom := "     " }
+
+large_dice_lines :: Dice -> List Text := λdice.
+  let first = die_face_lines dice.First in
+  let second = die_face_lines dice.Second in
+  from
+    [ "┌─────┐  ┌─────┐"
+      "│`first.Die_Top`│  │`second.Die_Top`│"
+      "│`first.Die_Middle`│  │`second.Die_Middle`│"
+      "│`first.Die_Bottom`│  │`second.Die_Bottom`│"
+      "└─────┘  └─────┘"
+    ]
+
+
+outcome_text :: Game_Outcome -> Text := λoutcome.
+  deconstruct outcome into
+    Awaiting_Roll -> "Slå tärningarna."
+  | Game_Resumed -> "Spelet har återupptagits. Slå tärningarna."
+  | Player_Won name -> "`name` har vunnit!"
+  | Turn_Started name -> "`name`s tur. Slå tärningarna."
+  | Extra_Roll previous -> "`outcome_text previous` Du slog lika och får slå igen."
+  | Payment_Required reason missing ->
+      "`outcome_text reason` Du saknar `missing` kr; sälj eller belåna egendom, betala sedan skulden, eller gå i konkurs."
+  | Card_Applied kind -> card_text kind
+  | Card_Received kind amount -> "`card_text kind` Du får `amount` kr."
+  | Card_Total kind amount -> "`card_text kind` Summa: `amount` kr."
+  | Invalid_Board_Position position -> "Ogiltig position: `position`."
+  | Landed_On_Go -> "Du landade på GÅ."
+  | Visiting_Jail -> "Du är bara på besök i fängelset."
+  | Free_Parking_Visited -> "Fri parkering: inget händer enligt originalreglerna."
+  | Sent_To_Jail_By_Square -> "Gå direkt i fängelse. Inkassera inte 200 kr."
+  | Income_Tax_Due amount -> "Betala `amount` kr i inkomstskatt."
+  | Luxury_Tax_Due amount -> "Betala `amount` kr i lyxskatt."
+  | Property_Available deed ->
+      deconstruct Board.property_at deed into
+        This property -> "`Property.name property` är ledig och kostar `Property.price property` kr."
+      | Nope -> "Egendomen är ledig."
+  | Landed_On_Own_Property deed -> "Du landade på din egen egendom, `property_name deed`."
+  | Landed_On_Mortgaged_Property deed -> "`property_name deed` är belånad; ingen hyra tas ut."
+  | Rent_Required amount owner -> "Betala `amount` kr i hyra till `owner`."
+  | Dice_Rolled dice -> "Du slog `dice_text dice`."
+  | Sent_To_Jail_By_Doubles -> "Tre lika slag i rad: direkt i fängelse."
+  | Escaped_Jail_By_Doubles -> "Lika! Du slipper ur fängelset."
+  | Forced_Jail_Fine_Paid amount -> "Tredje misslyckade försöket: betala `amount` kr och flytta."
+  | Forced_Jail_Fine_Due amount -> "Tredje misslyckade försöket: betala `amount` kr innan du flyttar."
+  | Waiting_In_Jail attempts -> "Inte lika. Du stannar i fängelset (`attempts`/3)."
+  | Property_Not_Found _ -> "Egendomen finns inte."
+  | Cannot_Afford_Property _ -> "Du har inte råd; avstå och låt auktionen börja."
+  | Property_Purchased deed price -> "Du köpte `property_name deed` för `price` kr."
+  | Auction_Started _ -> "Auktion! Alla aktiva spelare får bjuda."
+  | Auction_Without_Bids _ -> "Ingen bjöd; egendomen stannar hos banken."
+  | Auction_Leader_Unable_To_Pay name amount -> "Auktionen avbröts: `name` saknar `amount` kr."
+  | Auction_Won name _ amount -> "`name` vann auktionen med `amount` kr."
+  | Bid_Must_Exceed amount -> "Budet måste vara högre än `amount` kr."
+  | Bid_Exceeds_Cash name cash -> "`name` har bara `cash` kr."
+  | Bid_Placed name amount -> "`name` bjuder `amount` kr."
+  | Bid_Passed name -> "`name` passar."
+  | Street_Not_Owned deed -> "Du äger inte `property_name deed`."
+  | Monopoly_Required group -> "Du måste äga hela `colour_group_name group`."
+  | Mortgaged_Group_Prevents_Building group -> "Ingen gata i `colour_group_name group` får vara belånad."
+  | Hotel_Already_Built deed -> "`property_name deed` har redan hotell."
+  | Must_Build_Evenly group -> "Du måste bygga jämnt i `colour_group_name group`."
+  | Cannot_Afford_Building deed -> "Du har inte råd att bygga på `property_name deed`."
+  | Bank_Has_No_Houses -> "Banken har inga hus kvar."
+  | Bank_Has_No_Hotels -> "Banken har inga hotell kvar."
+  | Hotel_Built deed -> "Du byggde hotell på `property_name deed`."
+  | House_Built deed -> "Du byggde hus på `property_name deed`."
+  | Street_Required_For_Building _ -> "Bara gator kan bebyggas."
+  | No_Building_To_Sell _ -> "Det finns ingen byggnad att sälja."
+  | Must_Sell_Evenly group -> "Du måste sälja jämnt i `colour_group_name group`."
+  | Bank_Cannot_Exchange_Hotel -> "Banken saknar fyra hus för att växla hotellet."
+  | Hotel_Sold deed -> "Du sålde hotellet på `property_name deed` till halva priset."
+  | House_Sold deed -> "Du sålde ett hus på `property_name deed` till halva priset."
+  | No_Sellable_Building _ -> "Det finns ingen säljbar byggnad där."
+  | Property_Not_Owned deed -> "Du äger inte `property_name deed`."
+  | Property_Already_Mortgaged deed -> "`property_name deed` är redan belånad."
+  | Group_Buildings_Prevent_Mortgage group -> "Sälj alla byggnader i `colour_group_name group` först."
+  | Property_Mortgaged deed value -> "`property_name deed` belånades för `value` kr."
+  | No_Deed_For_Property _ -> "Du har inget lagfartskort för den rutan."
+  | Property_Not_Mortgaged deed -> "`property_name deed` är inte belånad."
+  | Cannot_Afford_Redemption cost -> "Det kostar `cost` kr att lösa lånet."
+  | Property_Redeemed deed cost -> "Lånet på `property_name deed` löstes för `cost` kr."
+  | Trade_Completed proposer recipient interest ->
+      let fee = if interest = 0 then "" else " Belåningsränta till banken: `interest` kr." in
+      "`proposer` och `recipient` genomförde ett byte.`fee`"
+  | Trade_Declined name -> "`name` avböjde bytesförslaget."
+  | Trade_Invalid problem -> trade_error_text problem
+  | Debt_Remains missing -> "Du saknar fortfarande `missing` kr."
+  | Debt_Paid amount -> "Skulden på `amount` kr är betald."
+  | Player_Bankrupt name -> "`name` har gått i konkurs."
+  | Input_Rejected problem -> input_error_text problem
+  | Command_Not_Allowed -> "Det kommandot är inte tillåtet just nu."
+  | Not_In_Jail -> "Du sitter inte i fängelse."
+  | Jail_Fine_Paid amount -> "Du betalade `amount` kr och är fri. Slå tärningarna."
+  | Jail_Fine_Due amount -> "Betala `amount` kr för att lämna fängelset."
+  | Escape_Card_Missing -> "Du har inget frikort."
+  | Escape_Card_Used -> "Du använde frikortet. Slå tärningarna."
+  | Auction_Command_Not_Allowed -> "Under auktionen kan du bjuda, passa eller förvalta egendom."
+  | Debt_Command_Required -> "Lös skulden: sälj, belåna, betala eller förklara konkurs."
+
+witness Display Game_Outcome :=
+  { display := outcome_text }
+
+roll_note :: Game_Outcome -> Text := λoutcome.
+  deconstruct outcome into
+    Rent_Required amount owner -> " · hyra `amount` till `owner`"
+  | Income_Tax_Due amount -> " · skatt `amount`"
+  | Luxury_Tax_Due amount -> " · skatt `amount`"
+  | Sent_To_Jail_By_Square -> " · direkt i fängelse"
+  | Sent_To_Jail_By_Doubles -> " · tre lika"
+  | Escaped_Jail_By_Doubles -> " · fri med lika"
+  | Waiting_In_Jail attempts -> " · kvar i fängelse `attempts`/3"
+  | Card_Received _ amount -> " · kort +`amount`"
+  | Card_Total _ amount -> " · kort `amount`"
+  | Payment_Required _ _ -> " · skuld"
+  | otherwise -> ""
+
+rolled_log_text :: Game_Log_Entry -> Text := λentry.
+  let origin = position_name entry.Log_From_Position in
+  let (destination, note) =
+    deconstruct entry.Log_Cards into
+      Cons reveal _ -> (position_name reveal.Reveal_Position, "")
+    | Nil ->
+        deconstruct entry.Log_Result into
+          Sent_To_Jail_By_Square -> (position_name 30, "")
+        | otherwise -> (position_name entry.Log_Position, roll_note entry.Log_Result)
+  in
+  let movement = "`destination` (från `origin`)" in
+  perhaps "`movement`"
+    (λdice. "`dice_text dice` · `movement``note`")
+    entry.Log_Dice
+
+square_resolution_text :: Game_Log_Entry -> Perhaps Text := λentry.
+  deconstruct entry.Log_Result into
+    Sent_To_Jail_By_Square ->
+      This "  ↳ Fängelset (från `position_name 30`)"
+  | otherwise -> Nope
+
+card_source_text :: Card_Source -> Text := λsource.
+  deconstruct source into
+    Chance_Deck -> "Chans"
+  | Community_Deck -> "Allmänning"
+
+card_log_text :: Card_Reveal -> Text := λreveal.
+  "  `card_source_text reveal.Reveal_Source`: `card_text reveal.Reveal_Card`"
+
+card_resolution_text :: Game_Log_Entry -> Text := λentry.
+  let destination = position_name entry.Log_Position in
+  let origin = perhaps entry.Log_From_Position (λreveal. reveal.Reveal_Position) (List.last entry.Log_Cards) in
+  let movement =
+    if origin = entry.Log_Position then destination
+    else "`destination` (från `position_name origin` · kort)"
+  in "  ↳ `movement``roll_note entry.Log_Result`"
+
+transfer_log_text :: Player_Transfer -> Text := λtransfer.
+  "  ⇢ `transfer.Transfer_From` betalade `transfer.Transfer_To` · `transfer.Transfer_Amount` kr"
+
+log_entry_text :: Game_Log_Entry -> Text := λentry.
+  deconstruct entry.Log_Command into
+    Roll_Dice -> rolled_log_text entry
+  | Buy_Property ->
+      deconstruct entry.Log_Result into
+        Property_Purchased deed amount -> "Köpte `property_name deed` · `amount` kr"
+      | otherwise -> "Kunde inte köpa"
+  | Decline_Property ->
+      deconstruct entry.Log_Result into
+        Auction_Started deed -> "Auktionerade `property_name deed`"
+      | otherwise -> "Avstod köp"
+  | Bid amount ->
+      deconstruct entry.Log_Result into
+        Auction_Won winner deed price ->
+          "Bjöd `amount` kr · `winner` vann `property_name deed` för `price` kr"
+      | otherwise -> "Bjöd `amount` kr"
+  | Pass_Auction ->
+      deconstruct entry.Log_Result into
+        Auction_Won winner deed price ->
+          "Passade · `winner` vann `property_name deed` för `price` kr"
+      | Auction_Without_Bids deed -> "Passade · ingen bjöd på `property_name deed`"
+      | otherwise -> "Passade i auktionen"
+  | Build_House deed ->
+      deconstruct entry.Log_Result into
+        Hotel_Built _ -> "Byggde hotell · `property_name deed`"
+      | House_Built _ -> "Byggde hus · `property_name deed`"
+      | otherwise -> "Kunde inte bygga"
+  | Sell_House deed -> "Sålde byggnad · `property_name deed`"
+  | Mortgage deed -> "Belånade `property_name deed`"
+  | Redeem deed -> "Löste lånet · `property_name deed`"
+  | Execute_Trade _ ->
+      deconstruct entry.Log_Result into
+        Trade_Completed _ recipient _ -> "Genomförde byte med `recipient`"
+      | Trade_Invalid problem -> "Ogiltigt byte · `trade_error_text problem`"
+      | otherwise -> "Försökte genomföra byte"
+  | Decline_Trade _ ->
+      deconstruct entry.Log_Result into
+        Trade_Declined name -> "`name` avböjde ett byte"
+      | otherwise -> "Byte avböjdes"
+  | Pay_Debt ->
+      deconstruct entry.Log_Result into
+        Debt_Paid amount -> "Betalade skuld · `amount` kr"
+      | otherwise -> "Försökte betala skuld"
+  | Declare_Bankruptcy -> "Gick i konkurs"
+  | Pay_Jail_Fine -> "Betalade fängelseböter"
+  | Use_Escape_Card -> "Använde frikort"
+  | otherwise -> outcome_text entry.Log_Result
+
+(* One command may tell a short story: roll, one or more recursively drawn cards, and
+   the square/effect where resolution stopped.  Keep those facts as separate log rows
+   so the view can wrap them without throwing any part away. *)
+log_action_text :: Perhaps Player_Name -> Text -> Text := λactor action.
+  perhaps "• `action`" (λname. "• `name` · `action`") actor
+
+log_entry_lines :: Perhaps Player_Name -> Game_Log_Entry -> List Text := λactor entry.
+  let action_lines =
+    deconstruct entry.Log_Command into
+      Roll_Dice ->
+        let first = log_action_text actor (rolled_log_text entry) in
+        deconstruct entry.Log_Cards into
+          Nil ->
+            perhaps
+              (List.singleton first)
+              (λresolution. from [first; resolution])
+              (square_resolution_text entry)
+        | Cons _ _ ->
+            List.append
+              (Cons first (List.map card_log_text entry.Log_Cards))
+              (List.singleton (card_resolution_text entry))
+    | otherwise -> List.singleton (log_action_text actor (log_entry_text entry))
+  in List.append action_lines (List.map transfer_log_text entry.Log_Transfers)

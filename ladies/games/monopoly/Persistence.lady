@@ -1,0 +1,434 @@
+(* Versioned native save format for Monopoly.  This is deliberately an explicit codec:
+   a save file is game data, not a dump of the compiler's runtime representation. *)
+use Stdlib.
+use Stdlib.Binary.
+
+use Domain.
+use Domain.Board.
+
+Save_Fault ::=
+    Save_Read_Failed Int
+  | Save_Write_Failed Int
+  | Save_Truncated
+  | Save_Bad_Header
+  | Save_Unsupported_Version Int
+  | Save_Bad_Data
+  | Save_Bad_Text
+
+Saved_Roster ::= Saved_Roster (List Player) (List Title) Bank Player_Id
+
+Saved_Future ::= Saved_Future Int (Perhaps Dice) LCG Chance_Card_Deck Community_Card_Deck
+
+witness Display Save_Fault :=
+  { display := λfault.
+      deconstruct fault into
+        Save_Read_Failed _ -> "Kunde inte läsa sparfilen."
+      | Save_Write_Failed _ -> "Kunde inte skriva sparfilen."
+      | Save_Truncated -> "Sparfilen är avklippt."
+      | Save_Bad_Header -> "Filen är inte ett Monopol-spel."
+      | Save_Unsupported_Version version -> "Sparfilens version `version` stöds inte."
+      | Save_Bad_Data -> "Sparfilen innehåller ogiltig speldata."
+      | Save_Bad_Text -> "Sparfilen innehåller ogiltig text."
+  }
+
+save_magic :: Int := 1297043023
+save_version :: Int := 1
+
+read_u8 :: Get Save_Fault Int := map_error (const Save_Truncated) u8
+read_u32 :: Get Save_Fault Int := map_error (const Save_Truncated) u32_be
+read_u64 :: Get Save_Fault Int := map_error (const Save_Truncated) u64_be
+read_bytes :: Int -> Get Save_Fault Bytes := λcount. map_error (const Save_Truncated) (take count)
+
+put_bool :: Bool -> Put Unit := λvalue. put_u8 (if value then 1 else 0)
+
+get_bool :: Get Save_Fault Bool :=
+  let* tag = read_u8 in
+  deconstruct tag into 0 -> pure false | 1 -> pure true | otherwise -> fail Save_Bad_Data
+
+put_text :: Text -> Put Unit := λtext.
+  let bytes = Text.to_bytes text in
+  let* _ = put_u32_be (Bytes.length bytes) in
+  put_slice bytes
+
+get_text :: Get Save_Fault Text :=
+  let* count = read_u32 in
+  if count < 0 or count > 1048576 then fail Save_Bad_Data else
+    let* bytes = read_bytes count in
+    deconstruct Text.from_bytes bytes into
+      This text -> pure text
+    | Nope -> fail Save_Bad_Text
+
+put_list :: ∀α. (α -> Put Unit) -> List α -> Put Unit := λput_element values.
+  let* _ = put_u32_be (List.length values) in
+  put_each put_element values
+
+put_each :: ∀α. (α -> Put Unit) -> List α -> Put Unit := λput_element values.
+  deconstruct values into
+    Nil -> pure ()
+  | Cons value rest -> let* _ = put_element value in put_each put_element rest
+
+get_list :: ∀α. Get Save_Fault α -> Get Save_Fault (List α) := λget_element.
+  let* count = read_u32 in
+  if count < 0 or count > 4096 then fail Save_Bad_Data else get_n get_element count
+
+get_n :: ∀α. Get Save_Fault α -> Int -> Get Save_Fault (List α) := λget_element count.
+  if count <= 0 then pure Nil else
+    let* value = get_element in
+    let* rest = get_n get_element (count - 1) in
+    pure (Cons value rest)
+
+put_card_source :: Card_Source -> Put Unit := λsource.
+  put_u8 (deconstruct source into Chance_Deck -> 0 | Community_Deck -> 1)
+
+get_card_source :: Get Save_Fault Card_Source :=
+  let* tag = read_u8 in
+  deconstruct tag into
+    0 -> pure Chance_Deck
+  | 1 -> pure Community_Deck
+  | otherwise -> fail Save_Bad_Data
+
+put_control :: Player_Control -> Put Unit := λcontrol.
+  put_u8
+    (deconstruct control into
+      Human_Control -> 0
+    | Npc_Control Cautious_Npc -> 1
+    | Npc_Control Balanced_Npc -> 2
+    | Npc_Control Bold_Npc -> 3)
+
+get_control :: Get Save_Fault Player_Control :=
+  let* tag = read_u8 in
+  deconstruct tag into
+    0 -> pure Human_Control
+  | 1 -> pure (Npc_Control Cautious_Npc)
+  | 2 -> pure (Npc_Control Balanced_Npc)
+  | 3 -> pure (Npc_Control Bold_Npc)
+  | otherwise -> fail Save_Bad_Data
+
+put_jail :: Jail_State -> Put Unit := λstate.
+  deconstruct state into
+    Free -> put_u8 0
+  | In_Jail attempts -> let* _ = put_u8 1 in put_u32_be attempts
+
+get_jail :: Get Save_Fault Jail_State :=
+  let* tag = read_u8 in
+  deconstruct tag into
+    0 -> pure Free
+  | 1 -> let* attempts = read_u32 in if attempts <= 3 then pure (In_Jail attempts) else fail Save_Bad_Data
+  | otherwise -> fail Save_Bad_Data
+
+put_player :: Player -> Put Unit := λplayer.
+  let* _ = put_u32_be (Player_Id.number player.Id) in
+  let Player_Name name = player.Name in
+  let* _ = put_text name in
+  let* _ = put_control player.Control in
+  let* _ = put_u64_be player.Cash in
+  let* _ = put_u32_be player.Position in
+  let* _ = put_jail player.Jail in
+  let* _ = put_list put_card_source player.Escape_Cards in
+  put_bool player.Bankrupt
+
+get_player :: Get Save_Fault Player :=
+  let* id = read_u32 in
+  let* name = get_text in
+  let* control = get_control in
+  let* cash = read_u64 in
+  let* position = read_u32 in
+  let* jail = get_jail in
+  let* cards = get_list get_card_source in
+  let* bankrupt = get_bool in
+  if id <= 0 or cash < 0 or position < 0 or position >= 40 then fail Save_Bad_Data else
+    pure
+      ({ Id := Player_Id id
+         Name := Player_Name name
+         Control := control
+         Cash := cash
+         Position := position
+         Jail := jail
+         Escape_Cards := cards
+         Bankrupt := bankrupt
+       } :: Player)
+
+put_title_kind :: Title_Kind -> Put Unit := λkind.
+  deconstruct kind into
+    Fixed_Title -> put_u8 0
+  | Street_Title development ->
+      deconstruct development into
+        Undeveloped -> put_u8 1
+      | Houses_Development count ->
+          let* _ = put_u8 2 in put_u8 (House_Count.number count)
+      | Hotel_Development -> put_u8 3
+
+get_title_kind :: Get Save_Fault Title_Kind :=
+  let* tag = read_u8 in
+  deconstruct tag into
+    0 -> pure Fixed_Title
+  | 1 -> pure (Street_Title Undeveloped)
+  | 2 ->
+      let* count = read_u8 in
+      deconstruct count into
+        1 -> pure (Street_Title (Houses_Development House_Count.first))
+      | 2 -> pure (Street_Title (Houses_Development (Perhaps.expect "saved house count 2" (House_Count.next House_Count.first))))
+      | 3 ->
+          let two = Perhaps.expect "saved house count 2" (House_Count.next House_Count.first) in
+          pure (Street_Title (Houses_Development (Perhaps.expect "saved house count 3" (House_Count.next two))))
+      | 4 -> pure (Street_Title (Houses_Development House_Count.maximum))
+      | otherwise -> fail Save_Bad_Data
+  | 3 -> pure (Street_Title Hotel_Development)
+  | otherwise -> fail Save_Bad_Data
+
+put_title :: Title -> Put Unit := λtitle.
+  let* _ = put_u32_be (Property_Id.number title.Deed) in
+  let* _ = put_u32_be (Player_Id.number title.Owner) in
+  let* _ = put_title_kind title.Kind in
+  put_bool title.Mortgaged
+
+get_title :: Get Save_Fault Title :=
+  let* deed = read_u32 in
+  let* owner = read_u32 in
+  let* kind = get_title_kind in
+  let* mortgaged = get_bool in
+  pure ({ Deed := Property_Id deed; Owner := Player_Id owner; Kind := kind; Mortgaged := mortgaged } :: Title)
+
+put_dice :: Dice -> Put Unit := λdice.
+  let* _ = put_u8 dice.First in put_u8 dice.Second
+
+get_dice :: Get Save_Fault Dice :=
+  let* first = read_u8 in
+  let* second = read_u8 in
+  if first < 1 or first > 6 or second < 1 or second > 6 then fail Save_Bad_Data
+  else pure ({ First := first; Second := second } :: Dice)
+
+put_last_roll :: Perhaps Dice -> Put Unit := λrolled.
+  deconstruct rolled into
+    Nope -> put_u8 0
+  | This dice -> let* _ = put_u8 1 in put_dice dice
+
+get_last_roll :: Get Save_Fault (Perhaps Dice) :=
+  let* tag = read_u8 in
+  deconstruct tag into 0 -> pure Nope | 1 -> fmap This get_dice | otherwise -> fail Save_Bad_Data
+
+chance_tag :: Chance_Card -> Int := λcard.
+  deconstruct card into
+    Chance_Advance_To_Go -> 0
+  | Chance_Advance_To_Norrmalmstorg -> 1
+  | Chance_Advance_To_Stureplan -> 2
+  | Chance_Advance_To_Eriksgatan -> 3
+  | Chance_Advance_To_Nearest_Station -> 4
+  | Chance_Advance_To_Nearest_Utility -> 5
+  | Chance_Move_Back_Three -> 6
+  | Chance_Go_To_Jail -> 7
+  | Chance_Bank_Dividend -> 8
+  | Chance_School_Fee -> 9
+  | Chance_Speeding_Fine -> 10
+  | Chance_Repairs -> 11
+  | Chance_Crossword_Prize -> 12
+  | Chance_Pay_Each_Player -> 13
+  | Chance_Escape_Jail -> 14
+
+get_chance_card :: Get Save_Fault Chance_Card :=
+  let* tag = read_u8 in
+  deconstruct tag into
+    0 -> pure Chance_Advance_To_Go
+  | 1 -> pure Chance_Advance_To_Norrmalmstorg
+  | 2 -> pure Chance_Advance_To_Stureplan
+  | 3 -> pure Chance_Advance_To_Eriksgatan
+  | 4 -> pure Chance_Advance_To_Nearest_Station
+  | 5 -> pure Chance_Advance_To_Nearest_Utility
+  | 6 -> pure Chance_Move_Back_Three
+  | 7 -> pure Chance_Go_To_Jail
+  | 8 -> pure Chance_Bank_Dividend
+  | 9 -> pure Chance_School_Fee
+  | 10 -> pure Chance_Speeding_Fine
+  | 11 -> pure Chance_Repairs
+  | 12 -> pure Chance_Crossword_Prize
+  | 13 -> pure Chance_Pay_Each_Player
+  | 14 -> pure Chance_Escape_Jail
+  | otherwise -> fail Save_Bad_Data
+
+community_tag :: Community_Card -> Int := λcard.
+  deconstruct card into
+    Community_Advance_To_Go -> 0
+  | Community_Bank_Error -> 1
+  | Community_Doctor_Fee -> 2
+  | Community_Stock_Sale -> 3
+  | Community_Go_To_Jail -> 4
+  | Community_Holiday_Fund -> 5
+  | Community_Tax_Refund -> 6
+  | Community_Birthday -> 7
+  | Community_Life_Insurance -> 8
+  | Community_Hospital_Fee -> 9
+  | Community_School_Fee -> 10
+  | Community_Consultancy_Fee -> 11
+  | Community_Repairs -> 12
+  | Community_Beauty_Contest -> 13
+  | Community_Inheritance -> 14
+  | Community_Escape_Jail -> 15
+
+get_community_card :: Get Save_Fault Community_Card :=
+  let* tag = read_u8 in
+  deconstruct tag into
+    0 -> pure Community_Advance_To_Go
+  | 1 -> pure Community_Bank_Error
+  | 2 -> pure Community_Doctor_Fee
+  | 3 -> pure Community_Stock_Sale
+  | 4 -> pure Community_Go_To_Jail
+  | 5 -> pure Community_Holiday_Fund
+  | 6 -> pure Community_Tax_Refund
+  | 7 -> pure Community_Birthday
+  | 8 -> pure Community_Life_Insurance
+  | 9 -> pure Community_Hospital_Fee
+  | 10 -> pure Community_School_Fee
+  | 11 -> pure Community_Consultancy_Fee
+  | 12 -> pure Community_Repairs
+  | 13 -> pure Community_Beauty_Contest
+  | 14 -> pure Community_Inheritance
+  | 15 -> pure Community_Escape_Jail
+  | otherwise -> fail Save_Bad_Data
+
+put_chance_card :: Chance_Card -> Put Unit := compose put_u8 chance_tag
+put_community_card :: Community_Card -> Put Unit := compose put_u8 community_tag
+
+put_chance_deck :: Chance_Card_Deck -> Put Unit := λ(Chance_Card_Deck cards).
+  put_list put_chance_card (List1.to_list cards)
+
+put_community_deck :: Community_Card_Deck -> Put Unit := λ(Community_Card_Deck cards).
+  put_list put_community_card (List1.to_list cards)
+
+get_chance_deck :: Get Save_Fault Chance_Card_Deck :=
+  let* cards = get_list get_chance_card in
+  deconstruct List1.try_from_list cards into
+    This nonempty -> pure (Chance_Card_Deck nonempty)
+  | Nope -> fail Save_Bad_Data
+
+get_community_deck :: Get Save_Fault Community_Card_Deck :=
+  let* cards = get_list get_community_card in
+  deconstruct List1.try_from_list cards into
+    This nonempty -> pure (Community_Card_Deck nonempty)
+  | Nope -> fail Save_Bad_Data
+
+put_header :: Unit -> Put Unit := λ_.
+  let* _ = put_u32_be save_magic in
+  put_u32_be save_version
+
+put_roster :: Game -> Put Unit := λgame.
+  let* _ = put_list put_player game.Players in
+  let* _ = put_list put_title game.Titles in
+  let* _ = put_u32_be game.Bank.Houses in
+  let* _ = put_u32_be game.Bank.Hotels in
+  put_u32_be (Player_Id.number game.Current)
+
+put_future :: Game -> Put Unit := λgame.
+  let* _ = put_u32_be game.Doubles_Rolled in
+  let* _ = put_last_roll game.Last_Roll in
+  let LCG random = game.Random in
+  let* _ = put_u64_be random in
+  let* _ = put_chance_deck game.Chance_Cards in
+  put_community_deck game.Community_Cards
+
+put_game :: Game -> Put Unit := λgame.
+  let* _ = put_header () in
+  let* _ = put_roster game in
+  put_future game
+
+player_id_present :: Player_Id -> List Player -> Bool := λwanted players.
+  Perhaps.is_this_and (List.find (λplayer. player.Id = wanted) players) (const true)
+
+unique_player_ids :: List Player -> Bool := λplayers.
+  deconstruct players into
+    Nil -> true
+  | Cons player rest -> not (player_id_present player.Id rest) and unique_player_ids rest
+
+unique_title_ids :: List Title -> Bool := λtitles.
+  deconstruct titles into
+    Nil -> true
+  | Cons title rest ->
+      Perhaps.is_empty (List.find (λother. other.Deed = title.Deed) rest) and unique_title_ids rest
+
+valid_title :: List Player -> Title -> Bool := λplayers title.
+  let owner_exists = player_id_present title.Owner players in
+  deconstruct Board.property_at title.Deed into
+    Nope -> false
+  | This (Street_Property _) ->
+      deconstruct title.Kind into Street_Title _ -> owner_exists | otherwise -> false
+  | This _ ->
+      deconstruct title.Kind into Fixed_Title -> owner_exists | otherwise -> false
+
+valid_loaded_core :: List Player -> List Title -> Bank -> Player_Id -> Bool := λplayers titles bank current.
+  let count = List.length players in
+  let player_count_valid = count >= 2 and count <= 4 in
+  let identities_valid = unique_player_ids players and unique_title_ids titles in
+  let ownership_valid = player_id_present current players and List.count (valid_title players) titles = List.length titles in
+  let stock_valid = bank.Houses >= 0 and bank.Houses <= 32 and bank.Hotels >= 0 and bank.Hotels <= 12 in
+  player_count_valid and identities_valid and ownership_valid and stock_valid
+
+get_header :: Get Save_Fault Unit :=
+  let* magic = read_u32 in
+  if not (magic = save_magic) then fail Save_Bad_Header else
+    let* version = read_u32 in
+    if version = save_version then pure () else fail (Save_Unsupported_Version version)
+
+get_roster :: Get Save_Fault Saved_Roster :=
+  let* players = get_list get_player in
+  let* titles = get_list get_title in
+  let* houses = read_u32 in
+  let* hotels = read_u32 in
+  let* current_number = read_u32 in
+  let current = Player_Id current_number in
+  let bank = { Houses := houses; Hotels := hotels } :: Bank in
+  if not (valid_loaded_core players titles bank current) then fail Save_Bad_Data else
+    pure (Saved_Roster players titles bank current)
+
+get_future :: Get Save_Fault Saved_Future :=
+  let* doubles = read_u32 in
+  let* last_roll = get_last_roll in
+  let* random = read_u64 in
+  let* chance = get_chance_deck in
+  let* community = get_community_deck in
+  if doubles < 0 or doubles > 2 then fail Save_Bad_Data else
+    pure (Saved_Future doubles last_roll (LCG random) chance community)
+
+restore_game :: Saved_Roster -> Saved_Future -> Game := λroster future.
+  deconstruct roster into
+    Saved_Roster players titles bank current ->
+      deconstruct future into
+        Saved_Future doubles last_roll random chance community ->
+          { Players := players
+            Titles := titles
+            Bank := bank
+            Current := current
+            Phase := Before_Roll
+            Doubles_Rolled := doubles
+            Last_Roll := last_roll
+            Random := random
+            Chance_Cards := chance
+            Community_Cards := community
+            Outcome := Game_Resumed
+            Pending_Cards := Nil
+            Player_Transfers := Nil
+            Log := Nil
+            Quit := false
+          }
+
+get_game :: Get Save_Fault Game :=
+  let* _ = get_header in
+  let* roster = get_roster in
+  let* future = get_future in
+  pure (restore_game roster future)
+
+can_save :: Game -> Bool := λgame.
+  deconstruct game.Phase into
+    Before_Roll -> List.is_empty game.Pending_Cards and not game.Quit
+  | otherwise -> false
+
+save :: Text -> Game -> IO (Result Save_Fault Unit) := λpath game.
+  let* buffer = Buffer.new_buffer 4096 in
+  let* _ = run_put (put_game game) buffer in
+  let* bytes = Buffer.move buffer in
+  let* written = write_file bytes path in
+  if written < 0 then pure (Fault (Save_Write_Failed written)) else pure (Return ())
+
+load :: Text -> IO (Result Save_Fault Game) := λpath.
+  let* mapped = mmap path in
+  deconstruct mapped into
+    Fault (Mmap_io code) -> pure (Fault (Save_Read_Failed code))
+  | Return bytes -> pure (run_get get_game bytes)

@@ -1,0 +1,1366 @@
+use Stdlib.
+use Stdlib.Random.
+use Stdlib.Data.Array.
+
+standard_rules :: Rules :=
+  { Starting_Cash := 1500
+    Salary := 200
+    Income_Tax_Amount := 200
+    Luxury_Tax_Amount := 100
+    Jail_Fine := 50
+    Maximum_Jail_Turns := 3
+    Houses_In_Bank := 32
+    Hotels_In_Bank := 12
+  }
+
+
+(* --------------------------------------------------------------- list lenses *)
+
+find_player :: Player_Id -> Game -> Perhaps Player := λwanted game.
+  List.find (λplayer. player.Id = wanted) game.Players
+
+change_player_in :: Player_Id -> (Player -> Player) -> List Player -> List Player := λwanted change players.
+  let+ player = players in
+  if player.Id = wanted then change player else player
+
+update_player :: Player_Id -> (Player -> Player) -> Game -> Game := λwanted change game.
+  { game: Players := change_player_in wanted change game.Players }
+
+current_player :: Game -> Player := λgame.
+  Perhaps.expect "Monopoly invariant: current player is absent"
+    (find_player game.Current game)
+
+active_players :: Game -> List Player := λgame.
+  let* player = game.Players in
+  if player.Bankrupt then Nil else pure player
+
+active_ids :: Game -> List Player_Id := λgame.
+  let+ player = active_players game in
+  player.Id
+
+find_title :: Property_Id -> Game -> Perhaps Title := λwanted game.
+  List.find (λtitle. title.Deed = wanted) game.Titles
+
+change_title_in :: Property_Id -> (Title -> Title) -> List Title -> List Title := λwanted change titles.
+  let+ title = titles in
+  if title.Deed = wanted then change title else title
+
+update_title :: Property_Id -> (Title -> Title) -> Game -> Game := λwanted change game.
+  { game: Titles := change_title_in wanted change game.Titles }
+
+titles_of :: Player_Id -> Game -> List Title := λowner game.
+  List.filter (λtitle. title.Owner = owner) game.Titles
+
+owns :: Player_Id -> Property_Id -> Game -> Bool := λowner deed game.
+  Perhaps.is_this_and (find_title deed game) (λtitle. title.Owner = owner)
+
+property_is_free :: Property_Id -> Game -> Bool := λdeed game.
+  Perhaps.is_empty (find_title deed game)
+
+player_name :: Player_Id -> Game -> Player_Name := λid game.
+  (Perhaps.expect "Monopoly invariant: player is absent" (find_player id game)).Name
+
+development_of :: Property_Id -> Game -> Development := λdeed game.
+  perhaps Undeveloped title_development (find_title deed game)
+
+title_development :: Title -> Development := λtitle.
+  deconstruct title.Kind into
+    Street_Title development -> development
+  | Fixed_Title -> Undeveloped
+
+new_title :: Property -> Player_Id -> Title := λproperty owner.
+  { Deed := Property.id property
+    Owner := owner
+    Kind := deconstruct property into
+      Street_Property _ -> Street_Title Undeveloped
+    | otherwise -> Fixed_Title
+    Mortgaged := false
+  }
+
+change_cash :: Int -> Player -> Player := λdelta player.
+  { player: Cash := player.Cash + delta }
+
+move_player :: Int -> Int -> Player -> Player := λdestination salary player.
+  { player: Position := destination; Cash := player.Cash + salary }
+
+imprison_player :: Player -> Player := λplayer.
+  { player: Position := 10; Jail := In_Jail 0 }
+
+free_player :: Player -> Player := λplayer. { player: Jail := Free }
+
+wait_in_jail :: Int -> Player -> Player := λattempts player.
+  { player: Jail := In_Jail attempts }
+
+give_escape_card :: Card_Source -> Player -> Player := λsource player.
+  { player: Escape_Cards := Cons source player.Escape_Cards }
+
+use_escape_card :: Player -> Player := λplayer.
+  { player: Jail := Free; Escape_Cards := List.tail player.Escape_Cards }
+
+pay_jail_and_free :: Player -> Player := λplayer.
+  { player: Cash := player.Cash - standard_rules.Jail_Fine; Jail := Free }
+
+mark_bankrupt :: Player -> Player := λplayer.
+  { player: Bankrupt := true; Cash := 0; Escape_Cards := Nil }
+
+set_development :: Development -> Title -> Title := λdevelopment title.
+  deconstruct title.Kind into
+    Street_Title _ ->
+      { Deed := title.Deed
+        Owner := title.Owner
+        Kind := Street_Title development
+        Mortgaged := title.Mortgaged
+      }
+  | Fixed_Title -> title
+
+set_mortgaged :: Bool -> Title -> Title := λmortgaged title.
+  { title: Mortgaged := mortgaged }
+
+
+(* ------------------------------------------------------------ game creation *)
+
+make_players :: List Player_Setup -> List Player := λsetups.
+  let+ setup, index = List.zip_with_index setups in
+  { Id := Player_Id (index + 1)
+    Name := setup.Setup_Name
+    Control := setup.Setup_Control
+    Cash := standard_rules.Starting_Cash
+    Position := 0
+    Jail := Free
+    Escape_Cards := Nil
+    Bankrupt := false
+  } :: Player
+
+new_game :: List Player_Setup -> Int -> Game := λsetups seed.
+  let (chance_cards, after_chance) = shuffled_chance_deck (LCG.from_seed seed) Board.chance_cards in
+  let (community_cards, random) = shuffled_community_deck after_chance Board.community_cards in
+  { Players := make_players setups
+    Titles := Nil
+    Bank := { Houses := standard_rules.Houses_In_Bank; Hotels := standard_rules.Hotels_In_Bank }
+    Current := Player_Id 1
+    Phase := Before_Roll
+    Doubles_Rolled := 0
+    Last_Roll := Nope
+    Random := random
+    Chance_Cards := chance_cards
+    Community_Cards := community_cards
+    Outcome := Awaiting_Roll
+    Pending_Cards := Nil
+    Player_Transfers := Nil
+    Log := Nil
+    Quit := false
+  }
+
+
+(* -------------------------------------------------------------- turn order *)
+
+next_active_after :: Player_Id -> Game -> Player_Id := λcurrent game.
+  let rotate = λseen remaining.
+    deconstruct remaining into
+      Nil ->
+        perhaps current (λfirst. first.Id)
+          (List.find (λplayer. not player.Bankrupt) game.Players)
+    | Cons player rest ->
+        if seen and not player.Bankrupt then player.Id
+        else rotate (seen or player.Id = current) rest
+  in rotate false game.Players
+
+winner :: Game -> Perhaps Player_Id := λgame.
+  deconstruct active_players game into
+    Cons player Nil -> This player.Id
+  | otherwise -> Nope
+
+advance_turn :: Game -> Game := λgame.
+  deconstruct winner game into
+    This champion -> { game: Phase := Finished champion; Current := champion; Outcome := Player_Won (player_name champion game) }
+  | Nope ->
+      let next = next_active_after game.Current game in
+      { game: Current := next
+              Phase := Before_Roll
+              Doubles_Rolled := 0
+              Last_Roll := Nope
+              Outcome := Turn_Started (player_name next game)
+      }
+
+after_landing :: Game -> Game := λgame.
+  deconstruct game.Last_Roll into
+    This dice ->
+      if Dice.doubles dice and game.Doubles_Rolled > 0
+        then { game: Phase := Before_Roll; Outcome := Extra_Roll game.Outcome }
+        else { game: Phase := After_Roll }
+  | Nope -> { game: Phase := After_Roll }
+
+
+(* -------------------------------------------------------- ownership and rent *)
+
+all_owned_by :: Player_Id -> List Property_Id -> Game -> Bool := λowner deeds game.
+  deconstruct deeds into
+    Nil -> true
+  | Cons deed rest -> owns owner deed game and all_owned_by owner rest game
+
+none_mortgaged :: List Property_Id -> Game -> Bool := λdeeds game.
+  deconstruct deeds into
+    Nil -> true
+  | Cons deed rest ->
+      Perhaps.is_this_and
+        (find_title deed game)
+        (λtitle. not title.Mortgaged and none_mortgaged rest game)
+
+owns_monopoly :: Player_Id -> Colour_Group -> Game -> Bool := λowner group game.
+  all_owned_by owner (Board.property_ids_in group) game
+
+count_stations :: Player_Id -> Game -> Int := λowner game.
+  List.count
+    (λtitle.
+      if title.Owner = owner then
+        Perhaps.is_this_and
+          (Board.property_at title.Deed)
+          (λproperty. deconstruct property into Station_Property _ -> true | otherwise -> false)
+      else false)
+    game.Titles
+
+count_utilities :: Player_Id -> Game -> Int := λowner game.
+  List.count
+    (λtitle.
+      if title.Owner = owner then
+        Perhaps.is_this_and
+          (Board.property_at title.Deed)
+          (λproperty. deconstruct property into Utility_Property _ -> true | otherwise -> false)
+      else false)
+    game.Titles
+
+street_rent :: Street -> Title -> Game -> Int := λstreet title game.
+  let schedule = street.Rent in
+  deconstruct title_development title into
+    Undeveloped -> if owns_monopoly title.Owner street.Group game then schedule.Bare_Rent * 2 else schedule.Bare_Rent
+  | Houses_Development count ->
+      Perhaps.expect "Monopoly invariant: incomplete house-rent schedule"
+        (Array.get schedule.House_Rents (House_Count.index count))
+  | Hotel_Development -> schedule.Hotel_Rent
+
+rent_due :: Property -> Title -> Dice -> Game -> Int := λproperty title dice game.
+  if title.Mortgaged then 0 else
+    deconstruct property into
+      Street_Property street -> street_rent street title game
+    | Station_Property _ ->
+        deconstruct count_stations title.Owner game into
+          1 -> 25
+        | 2 -> 50
+        | 3 -> 100
+        | otherwise -> 200
+    | Utility_Property _ ->
+        Dice.total dice * (if count_utilities title.Owner game = 2 then 10 else 4)
+
+
+(* --------------------------------------------------------------- money flow *)
+
+credit :: Player_Id -> Int -> Game -> Game := λrecipient amount game.
+  update_player recipient (change_cash amount) game
+
+debit :: Player_Id -> Int -> Game -> Game := λpayer amount game.
+  update_player payer (change_cash (-amount)) game
+
+settle_from :: Player_Id -> Creditor -> Int -> Game -> Game := λpayer creditor amount game.
+  let paid = debit payer amount game in
+  deconstruct creditor into
+    Bank_Creditor -> paid
+  | Player_Creditor recipient ->
+      let transferred = credit recipient amount paid in
+      let entry =
+        { Transfer_From := player_name payer game
+          Transfer_To := player_name recipient game
+          Transfer_Amount := amount
+        } :: Player_Transfer
+      in { transferred: Player_Transfers := List.append game.Player_Transfers (List.singleton entry) }
+
+settle_immediately :: Creditor -> Int -> Game -> Game := λcreditor amount game.
+  settle_from game.Current creditor amount game
+
+charge :: Creditor -> Int -> Game_Outcome -> Debt_Continuation -> Game -> Game := λcreditor amount reason resume game.
+  let payer = current_player game in
+  if payer.Cash >= amount then
+    let settled = settle_immediately creditor amount game in
+    deconstruct resume into
+      Debt_To_After_Roll -> after_landing { settled: Outcome := reason }
+    | Debt_To_Before_Roll -> { settled: Phase := Before_Roll; Outcome := reason }
+    | Debt_Move_From_Jail dice -> { settled: Outcome := reason; Phase := After_Roll }
+    | Debt_Continue_Payments plan -> run_payments plan { settled: Outcome := reason }
+  else
+    { game: Phase := Paying { Debtor := game.Current
+                Creditor := creditor
+                Amount := amount
+                Reason := reason
+                Resume := resume
+              }
+            Outcome := Payment_Required reason (amount - payer.Cash)
+    }
+
+payment_reason :: Payment_Completion -> Game_Outcome := λcompletion.
+  deconstruct completion into
+    Payments_After_Landing _ reason -> reason
+  | Payments_Advance_Turn _ reason -> reason
+  | Payments_Continue plan -> payment_reason plan.Completion
+
+run_payments :: Payment_Plan -> Game -> Game := λplan game.
+  deconstruct plan.Payments into
+    Nil ->
+      deconstruct plan.Completion into
+        Payments_After_Landing turn_player reason ->
+          let restored = { game: Current := turn_player; Outcome := reason } in
+          deconstruct find_player turn_player restored into
+            This player -> if player.Bankrupt then advance_turn restored else after_landing restored
+          | Nope -> advance_turn restored
+      | Payments_Advance_Turn turn_player reason ->
+          advance_turn { game: Current := turn_player; Outcome := reason }
+      | Payments_Continue next -> run_payments next game
+  | Cons payment rest ->
+      deconstruct find_player payment.Payer game into
+        Nope -> run_payments { plan: Payments := rest } game
+      | This payer ->
+          if payer.Bankrupt then run_payments { plan: Payments := rest } game
+          else if payer.Cash >= payment.Amount then
+            run_payments { plan: Payments := rest }
+              (settle_from payment.Payer payment.Creditor payment.Amount game)
+          else
+            { game:
+                Current := payment.Payer
+                Phase := Paying { Debtor := payment.Payer
+                    Creditor := payment.Creditor
+                    Amount := payment.Amount
+                    Reason := payment_reason plan.Completion
+                    Resume := Debt_Continue_Payments { plan: Payments := rest }
+                  }
+                Outcome := Payment_Required (payment_reason plan.Completion) (payment.Amount - payer.Cash)
+            }
+
+
+(* ----------------------------------------------------------- movement/cards *)
+
+roll_die :: LCG -> (Int, LCG) := λrandom.
+  let (number, next) = LCG.next random in
+  (1 + number % 6), next
+
+roll_two :: LCG -> (Dice, LCG) := λrandom.
+  let (first, once) = roll_die random in
+  let (second, twice) = roll_die once in
+  ({ First := first; Second := second }, twice)
+
+extract_at :: ∀α. Int -> List α -> Perhaps (α, List α) := λindex items.
+  if index < 0 then Nope else
+    deconstruct items into
+      Nil -> Nope
+    | Cons item rest ->
+        if index = 0 then This (item, rest) else
+          let+ picked, remains = extract_at (index - 1) rest in
+          picked, Cons item remains
+
+shuffle :: ∀α. LCG -> List α -> (List α, LCG) := λrandom items.
+  let loop = λgenerator remaining shuffled.
+    deconstruct remaining into
+      Nil -> (List.reverse shuffled, generator)
+    | otherwise ->
+        let (number, next) = LCG.next generator in
+        let index = number % List.length remaining in
+        let (picked, rest) =
+          Perhaps.expect "Monopoly invariant: shuffle index outside list"
+            (extract_at index remaining)
+        in loop next rest (Cons picked shuffled)
+  in loop random items Nil
+
+shuffled_chance_deck :: LCG -> List Chance_Card -> (Chance_Card_Deck, LCG) := λrandom cards.
+  let (shuffled, next) = shuffle random cards in
+  let nonempty = Perhaps.expect "Monopoly invariant: empty card deck" (List1.try_from_list shuffled) in
+  Chance_Card_Deck nonempty, next
+
+shuffled_community_deck :: LCG -> List Community_Card -> (Community_Card_Deck, LCG) := λrandom cards.
+  let (shuffled, next) = shuffle random cards in
+  let nonempty = Perhaps.expect "Monopoly invariant: empty card deck" (List1.try_from_list shuffled) in
+  Community_Card_Deck nonempty, next
+
+chance_card_kind :: Chance_Card -> Card_Kind := λcard.
+  deconstruct card into
+    Chance_Advance_To_Go -> Advance_To_Go_Card
+  | Chance_Advance_To_Norrmalmstorg -> Advance_To_Norrmalmstorg_Card
+  | Chance_Advance_To_Stureplan -> Advance_To_Stureplan_Card
+  | Chance_Advance_To_Eriksgatan -> Advance_To_Eriksgatan_Card
+  | Chance_Advance_To_Nearest_Station -> Advance_To_Nearest_Station_Card
+  | Chance_Advance_To_Nearest_Utility -> Advance_To_Nearest_Utility_Card
+  | Chance_Move_Back_Three -> Move_Back_Three_Card
+  | Chance_Go_To_Jail -> Go_To_Jail_Card_Kind
+  | Chance_Bank_Dividend -> Bank_Dividend_Card
+  | Chance_School_Fee -> Chance_School_Fee_Card
+  | Chance_Speeding_Fine -> Speeding_Fine_Card
+  | Chance_Repairs -> Chance_Repairs_Card
+  | Chance_Crossword_Prize -> Crossword_Prize_Card
+  | Chance_Pay_Each_Player -> Pay_Each_Player_Card
+  | Chance_Escape_Jail -> Escape_Jail_Card
+
+community_card_kind :: Community_Card -> Card_Kind := λcard.
+  deconstruct card into
+    Community_Advance_To_Go -> Advance_To_Go_Card
+  | Community_Bank_Error -> Bank_Error_Card
+  | Community_Doctor_Fee -> Doctor_Fee_Card
+  | Community_Stock_Sale -> Stock_Sale_Card
+  | Community_Go_To_Jail -> Go_To_Jail_Card_Kind
+  | Community_Holiday_Fund -> Holiday_Fund_Card
+  | Community_Tax_Refund -> Tax_Refund_Card
+  | Community_Birthday -> Birthday_Card
+  | Community_Life_Insurance -> Life_Insurance_Card
+  | Community_Hospital_Fee -> Hospital_Fee_Card
+  | Community_School_Fee -> Community_School_Fee_Card
+  | Community_Consultancy_Fee -> Consultancy_Fee_Card
+  | Community_Repairs -> Community_Repairs_Card
+  | Community_Beauty_Contest -> Beauty_Contest_Card
+  | Community_Inheritance -> Inheritance_Card
+  | Community_Escape_Jail -> Escape_Jail_Card
+
+rotate_chance :: List1 Chance_Card -> Chance_Card_Deck := λcards.
+  let rotated =
+    deconstruct cards.Tail into
+      Nil -> cards
+    | Cons next rest ->
+        { Head := next
+          Tail := List.append rest (List.singleton cards.Head)
+        } :: List1 Chance_Card
+  in Chance_Card_Deck rotated
+
+rotate_community :: List1 Community_Card -> Community_Card_Deck := λcards.
+  let rotated =
+    deconstruct cards.Tail into
+      Nil -> cards
+    | Cons next rest ->
+        { Head := next
+          Tail := List.append rest (List.singleton cards.Head)
+        } :: List1 Community_Card
+  in Community_Card_Deck rotated
+
+draw_chance :: Chance_Card_Deck -> (Card_Kind, Chance_Card_Deck) := λ(Chance_Card_Deck cards).
+  let card = chance_card_kind cards.Head in
+  deconstruct cards.Head into
+    Chance_Escape_Jail ->
+      let remaining = Perhaps.expect "Monopoly invariant: chance deck only contained its escape card" (List1.try_from_list cards.Tail)
+      in card, Chance_Card_Deck remaining
+  | otherwise -> card, rotate_chance cards
+
+draw_community :: Community_Card_Deck -> (Card_Kind, Community_Card_Deck) := λ(Community_Card_Deck cards).
+  let card = community_card_kind cards.Head in
+  deconstruct cards.Head into
+    Community_Escape_Jail ->
+      let remaining = Perhaps.expect "Monopoly invariant: community deck only contained its escape card" (List1.try_from_list cards.Tail)
+      in card, Community_Card_Deck remaining
+  | otherwise -> card, rotate_community cards
+
+return_escape_card :: Card_Source -> Game -> Game := λsource game.
+  deconstruct source into
+    Chance_Deck ->
+      let Chance_Card_Deck cards = game.Chance_Cards in
+      { game: Chance_Cards := Chance_Card_Deck { cards: Tail := List.append cards.Tail (List.singleton Chance_Escape_Jail) }
+      }
+  | Community_Deck ->
+      let Community_Card_Deck cards = game.Community_Cards in
+      { game: Community_Cards := Community_Card_Deck { cards: Tail := List.append cards.Tail (List.singleton Community_Escape_Jail) }
+      }
+
+send_to_jail :: Game_Outcome -> Game -> Game := λreason game.
+  let imprisoned = update_player game.Current imprison_player game in
+  { imprisoned: Phase := After_Roll; Doubles_Rolled := 0; Outcome := reason }
+
+move_current_to :: Int -> Bool -> Game -> Game := λdestination collect_salary game.
+  let player = current_player game in
+  let passed = collect_salary and destination < player.Position in
+  let moved = update_player game.Current (move_player destination (if passed then standard_rules.Salary else 0)) game in
+  moved
+
+move_current_by :: Int -> Game -> Game := λsteps game.
+  let player = current_player game in
+  let raw = player.Position + steps in
+  let destination = raw % 40 in
+  let passed = raw >= 40 in
+  update_player game.Current
+    (move_player destination (if passed then standard_rules.Salary else 0)) game
+
+repairs_cost :: Player_Id -> Int -> Int -> Game -> Int := λowner house_cost hotel_cost game.
+  List.fold_left
+    (λtotal title.
+      if title.Owner = owner then
+        deconstruct title_development title into
+          Undeveloped -> total
+        | Houses_Development count -> total + House_Count.number count * house_cost
+        | Hotel_Development -> total + hotel_cost
+      else total)
+    0 game.Titles
+
+nearest_ahead :: List Int -> Int -> Int := λpositions current.
+  perhaps
+    (Perhaps.expect "Monopoly invariant: nearest destination list is empty" (List.head positions))
+    id
+    (List.find (λposition. position > current) positions)
+
+dice_for_rent :: Game -> Dice := λgame.
+  perhaps { First := 0; Second := 0 } id game.Last_Roll
+
+resolve_property_with_rent :: Property -> (Title -> Game -> Int) -> Game -> Game := λproperty amount_due game.
+  let deed = Property.id property in
+  deconstruct find_title deed game into
+    Nope -> { game: Phase := Offering deed; Outcome := Property_Available deed }
+  | This title ->
+      if title.Owner = game.Current then after_landing { game: Outcome := Landed_On_Own_Property deed }
+      else if title.Mortgaged then after_landing { game: Outcome := Landed_On_Mortgaged_Property deed }
+      else
+        let amount = amount_due title game in
+        charge (Player_Creditor title.Owner) amount
+          (Rent_Required amount (player_name title.Owner game)) Debt_To_After_Roll game
+
+move_to_nearest_station :: Game -> Game := λgame.
+  let destination = nearest_ahead (from [5; 15; 25; 35]) (current_player game).Position in
+  let moved = move_current_to destination true game in
+  deconstruct Board.property_at (Property_Id destination) into
+    This property ->
+      resolve_property_with_rent property
+        (λtitle state. 2 * rent_due property title (dice_for_rent state) state)
+        moved
+  | Nope -> after_landing moved
+
+move_to_nearest_utility :: Game -> Game := λgame.
+  let destination = nearest_ahead (from [12; 28]) (current_player game).Position in
+  let moved = move_current_to destination true game in
+  deconstruct Board.property_at (Property_Id destination) into
+    This property ->
+      deconstruct find_title (Property.id property) moved into
+        This title ->
+          if not (title.Owner = moved.Current) and not title.Mortgaged then
+            let (dice, random) = roll_two moved.Random in
+            let rolled = { moved: Random := random } in
+            let amount = 10 * Dice.total dice in
+            charge (Player_Creditor title.Owner) amount
+              (Rent_Required amount (player_name title.Owner rolled)) Debt_To_After_Roll rolled
+          else resolve_property_with_rent property (λ_ _. 0) moved
+      | Nope -> resolve_property_with_rent property (λ_ _. 0) moved
+  | Nope -> after_landing moved
+
+(* Card movement is parameterised by the landing resolver.  Passing `land` to this
+   helper below gives us principled recursion without a hidden mutable dispatch table. *)
+apply_card_with :: (Game -> Game) -> Card_Source -> Card_Kind -> Game -> Game := λlanding source card game.
+  let move_to = λdestination collect.
+      let moved = move_current_to destination collect game in
+      landing { moved: Outcome := Card_Applied card }
+  in
+  let move_back = λsteps.
+      let player = current_player game in
+      let destination = (player.Position + 40 - steps) % 40 in
+      let moved = move_current_to destination false game in
+      landing { moved: Outcome := Card_Applied card }
+  in
+  let receive = λamount.
+      let received = credit game.Current amount game in
+      after_landing { received: Outcome := Card_Received card amount }
+  in
+  let pay_bank = λamount.
+    charge Bank_Creditor amount (Card_Applied card) Debt_To_After_Roll game
+  in
+  let escape_jail = λ_.
+      let updated = update_player game.Current (give_escape_card source) game in
+      after_landing { updated: Outcome := Card_Applied card }
+  in
+  let repair = λhouse hotel.
+      let amount = repairs_cost game.Current house hotel game in
+      charge Bank_Creditor amount (Card_Total card amount) Debt_To_After_Roll game
+  in
+  let pay_each = λamount.
+      let recipients = List.filter (λplayer. not player.Bankrupt and not (player.Id = game.Current)) game.Players in
+      let payments = List.map (λplayer. { Payer := game.Current; Creditor := Player_Creditor player.Id; Amount := amount } :: Payment) recipients in
+      run_payments
+        ({ Payments := payments
+           Completion := Payments_After_Landing game.Current (Card_Total card (List.length recipients * amount))
+         } :: Payment_Plan)
+        game
+  in
+  let receive_each = λamount.
+      let payers = List.filter (λplayer. not player.Bankrupt and not (player.Id = game.Current)) game.Players in
+      let payments = List.map (λplayer. { Payer := player.Id; Creditor := Player_Creditor game.Current; Amount := amount } :: Payment) payers in
+      run_payments
+        ({ Payments := payments
+           Completion := Payments_After_Landing game.Current (Card_Received card (List.length payers * amount))
+         } :: Payment_Plan)
+        game
+  in
+  deconstruct card into
+    Advance_To_Go_Card -> move_to 0 true
+  | Advance_To_Norrmalmstorg_Card -> move_to 39 true
+  | Advance_To_Stureplan_Card -> move_to 29 true
+  | Advance_To_Eriksgatan_Card -> move_to 11 true
+  | Advance_To_Nearest_Station_Card -> move_to_nearest_station game
+  | Advance_To_Nearest_Utility_Card -> move_to_nearest_utility game
+  | Move_Back_Three_Card -> move_back 3
+  | Go_To_Jail_Card_Kind -> send_to_jail (Card_Applied card) game
+  | Bank_Dividend_Card -> receive 50
+  | Chance_School_Fee_Card -> pay_bank 150
+  | Speeding_Fine_Card -> pay_bank 15
+  | Chance_Repairs_Card -> repair 25 100
+  | Crossword_Prize_Card -> receive 100
+  | Pay_Each_Player_Card -> pay_each 50
+  | Escape_Jail_Card -> escape_jail ()
+  | Bank_Error_Card -> receive 200
+  | Doctor_Fee_Card -> pay_bank 50
+  | Stock_Sale_Card -> receive 50
+  | Holiday_Fund_Card -> receive 100
+  | Tax_Refund_Card -> receive 20
+  | Birthday_Card -> receive_each 10
+  | Life_Insurance_Card -> receive 100
+  | Hospital_Fee_Card -> pay_bank 100
+  | Community_School_Fee_Card -> pay_bank 50
+  | Consultancy_Fee_Card -> receive 25
+  | Community_Repairs_Card -> repair 40 115
+  | Beauty_Contest_Card -> receive 10
+  | Inheritance_Card -> receive 100
+
+land :: Game -> Game := λgame.
+  let player = current_player game in
+  deconstruct Board.space_at player.Position into
+    Nope -> after_landing { game: Outcome := Invalid_Board_Position player.Position }
+  | This space ->
+      deconstruct space into
+        Go -> after_landing { game: Outcome := Landed_On_Go }
+      | Jail_Visit -> after_landing { game: Outcome := Visiting_Jail }
+      | Free_Parking -> after_landing { game: Outcome := Free_Parking_Visited }
+      | Go_To_Jail -> send_to_jail Sent_To_Jail_By_Square game
+      | Income_Tax ->
+          charge Bank_Creditor standard_rules.Income_Tax_Amount
+            (Income_Tax_Due standard_rules.Income_Tax_Amount) Debt_To_After_Roll game
+      | Luxury_Tax ->
+          charge Bank_Creditor standard_rules.Luxury_Tax_Amount
+            (Luxury_Tax_Due standard_rules.Luxury_Tax_Amount) Debt_To_After_Roll game
+      | Chance ->
+          let (card, deck) = draw_chance game.Chance_Cards in
+          let reveal =
+            { Reveal_Source := Chance_Deck
+              Reveal_Card := card
+              Reveal_Position := player.Position
+            } :: Card_Reveal
+          in
+          let revealed =
+            { game:
+                Chance_Cards := deck
+                Pending_Cards := List.append game.Pending_Cards (List.singleton reveal)
+            }
+          in apply_card_with land Chance_Deck card revealed
+      | Community_Chest ->
+          let (card, deck) = draw_community game.Community_Cards in
+          let reveal =
+            { Reveal_Source := Community_Deck
+              Reveal_Card := card
+              Reveal_Position := player.Position
+            } :: Card_Reveal
+          in
+          let revealed =
+            { game:
+                Community_Cards := deck
+                Pending_Cards := List.append game.Pending_Cards (List.singleton reveal)
+            }
+          in apply_card_with land Community_Deck card revealed
+      | Property_Space property ->
+          resolve_property_with_rent property
+            (λtitle state. rent_due property title (dice_for_rent state) state)
+            game
+
+(* --------------------------------------------------------------- jail/roll *)
+
+perform_move :: Dice -> Game -> Game := λdice game.
+  land (move_current_by (Dice.total dice) game)
+
+roll_command :: Game -> Game := λgame.
+  let (dice, random) = roll_two game.Random in
+  let rolled = { game: Random := random; Last_Roll := This dice } in
+  let player = current_player rolled in
+  deconstruct player.Jail into
+    Free ->
+      let doubles_count = if Dice.doubles dice then game.Doubles_Rolled + 1 else 0 in
+      if doubles_count >= 3 then
+        send_to_jail Sent_To_Jail_By_Doubles { rolled: Doubles_Rolled := doubles_count }
+      else
+        perform_move dice { rolled: Doubles_Rolled := doubles_count; Outcome := Dice_Rolled dice }
+  | In_Jail attempts ->
+      if Dice.doubles dice then
+        let freed = update_player game.Current free_player rolled in
+        perform_move dice { freed: Doubles_Rolled := 0; Outcome := Escaped_Jail_By_Doubles }
+      else if attempts + 1 >= standard_rules.Maximum_Jail_Turns then
+        let marked = update_player game.Current free_player rolled in
+        let payer = current_player marked in
+        if payer.Cash >= standard_rules.Jail_Fine then
+          let settled = settle_immediately Bank_Creditor standard_rules.Jail_Fine marked in
+          perform_move dice
+            { settled: Outcome := Forced_Jail_Fine_Paid standard_rules.Jail_Fine }
+        else
+          charge Bank_Creditor standard_rules.Jail_Fine
+            (Forced_Jail_Fine_Due standard_rules.Jail_Fine)
+            (Debt_Move_From_Jail dice) marked
+      else
+        let waiting = update_player game.Current (wait_in_jail (attempts + 1)) rolled in
+        { waiting: Phase := After_Roll; Doubles_Rolled := 0; Outcome := Waiting_In_Jail (attempts + 1) }
+
+
+(* ---------------------------------------------------------- buying/auction *)
+
+buy_offered :: Property_Id -> Game -> Game := λdeed game.
+  deconstruct Board.property_at deed into
+    Nope -> { game: Outcome := Property_Not_Found deed }
+  | This property ->
+      let price = Property.price property in
+      let buyer = current_player game in
+      if buyer.Cash < price then { game: Outcome := Cannot_Afford_Property deed }
+      else
+        let paid = debit game.Current price game in
+        let titled = { paid: Titles := Cons (new_title property game.Current) paid.Titles } in
+        after_landing { titled: Outcome := Property_Purchased deed price }
+
+begin_auction :: Property_Id -> Game -> Game := λdeed game.
+  { game: Phase := Auctioning { Property := deed
+            Bidders := active_ids game
+            Leader := Nope
+            Top_Bid := 0
+            Continue := Auction_After_Landing
+          }
+          Outcome := Auction_Started deed
+  }
+
+begin_estate_auction :: Bankruptcy_Continuation -> Property_Id -> List Property_Id -> Game -> Game := λcompletion deed rest game.
+  { game: Phase := Auctioning { Property := deed
+            Bidders := active_ids game
+            Leader := Nope
+            Top_Bid := 0
+            Continue := Auction_Estate completion rest
+          }
+          Outcome := Auction_Started deed
+  }
+
+continue_after_auction :: Auction_Continuation -> Game_Outcome -> Game -> Game := λcontinuation outcome game.
+  deconstruct continuation into
+    Auction_After_Landing -> after_landing { game: Outcome := outcome }
+  | Auction_Estate completion remaining ->
+      deconstruct remaining into
+        Nil ->
+          deconstruct completion into
+            Bankruptcy_Advance_Turn bankrupt_player ->
+              advance_turn { game: Current := bankrupt_player; Outcome := outcome }
+          | Bankruptcy_Continue_Payments plan -> run_payments plan { game: Outcome := outcome }
+      | Cons next rest -> begin_estate_auction completion next rest { game: Outcome := outcome }
+
+finish_auction :: Auction -> Game -> Game := λauction game.
+  deconstruct auction.Leader into
+    Nope -> continue_after_auction auction.Continue (Auction_Without_Bids auction.Property) game
+  | This buyer ->
+      deconstruct find_player buyer game into
+        Nope -> continue_after_auction auction.Continue (Auction_Without_Bids auction.Property) game
+      | This player ->
+          if player.Cash < auction.Top_Bid then
+            continue_after_auction auction.Continue
+              (Auction_Leader_Unable_To_Pay player.Name auction.Top_Bid) game
+          else
+            let paid = update_player buyer (change_cash (-auction.Top_Bid)) game in
+            let titled =
+              deconstruct Board.property_at auction.Property into
+                This property -> { paid: Titles := Cons (new_title property buyer) paid.Titles }
+              | Nope -> paid
+            in
+            continue_after_auction auction.Continue
+              (Auction_Won (player_name buyer game) auction.Property auction.Top_Bid) titled
+
+auction_bid :: Int -> Auction -> Game -> Game := λamount auction game.
+  deconstruct auction.Bidders into
+    Nil -> finish_auction auction game
+  | Cons bidder rest ->
+      deconstruct find_player bidder game into
+        Nope -> { game: Phase := Auctioning { auction: Bidders := rest } }
+      | This player ->
+          if amount <= auction.Top_Bid then { game: Outcome := Bid_Must_Exceed auction.Top_Bid }
+          else if amount > player.Cash then { game: Outcome := Bid_Exceeds_Cash player.Name player.Cash }
+          else
+            let eligible =
+              perhaps rest
+                (λold_leader. List.append rest (List.singleton old_leader))
+                auction.Leader
+            in
+            let next = { auction: Bidders := eligible; Leader := This bidder; Top_Bid := amount } in
+            if List.is_empty eligible then finish_auction next game
+            else { game: Phase := Auctioning next; Outcome := Bid_Placed player.Name amount }
+
+auction_pass :: Auction -> Game -> Game := λauction game.
+  deconstruct auction.Bidders into
+    Nil -> finish_auction auction game
+  | Cons bidder rest ->
+      let next = { auction: Bidders := rest } in
+      if List.is_empty rest then finish_auction next { game: Outcome := Bid_Passed (player_name bidder game) }
+      else { game: Phase := Auctioning next; Outcome := Bid_Passed (player_name bidder game) }
+
+
+(* ------------------------------------------------------ buildings/mortgages *)
+
+group_developments :: Colour_Group -> Game -> List Development := λgroup game.
+  List.map (λdeed. development_of deed game) (Board.property_ids_in group)
+
+minimum :: List Development -> Development := λvalues.
+  deconstruct values into
+    Nil -> Undeveloped
+  | Cons first rest -> List.fold_left min first rest
+
+maximum :: List Development -> Development := λvalues.
+  deconstruct values into
+    Nil -> Undeveloped
+  | Cons first rest -> List.fold_left max first rest
+
+group_has_buildings :: Colour_Group -> Game -> Bool := λgroup game.
+  List.count Development.has_buildings (group_developments group game) > 0
+
+change_bank :: (Bank -> Bank) -> Game -> Game := λchange game.
+  { game: Bank := change game.Bank }
+
+bank_uses_house :: Bank -> Bank := λbank.
+  { bank: Houses := bank.Houses - 1 }
+
+bank_uses_hotel :: Bank -> Bank := λbank.
+  let returned_houses = { bank: Houses := bank.Houses + 4 } in
+  { returned_houses: Hotels := returned_houses.Hotels - 1 }
+
+bank_receives_house :: Bank -> Bank := λbank.
+  { bank: Houses := bank.Houses + 1 }
+
+bank_receives_hotel :: Bank -> Bank := λbank.
+  let exchanged_houses = { bank: Houses := bank.Houses - 4 } in
+  { exchanged_houses: Hotels := exchanged_houses.Hotels + 1 }
+
+build :: Property_Id -> Game -> Game := λdeed game.
+  deconstruct Board.property_at deed, find_title deed game into
+    This (Street_Property street), This title ->
+      let group_deeds = Board.property_ids_in street.Group in
+      let player = current_player game in
+      if not (title.Owner = game.Current) then { game: Outcome := Street_Not_Owned deed }
+      else if not (owns_monopoly game.Current street.Group game) then { game: Outcome := Monopoly_Required street.Group }
+      else if not (none_mortgaged group_deeds game) then { game: Outcome := Mortgaged_Group_Prevents_Building street.Group }
+      else if title_development title > minimum (group_developments street.Group game) then { game: Outcome := Must_Build_Evenly street.Group }
+      else if player.Cash < street.House_Price then { game: Outcome := Cannot_Afford_Building deed }
+      else
+        deconstruct Development.advance (title_development title) into
+          Nope -> { game: Outcome := Hotel_Already_Built deed }
+        | This Advance_With_Hotel ->
+            if game.Bank.Hotels <= 0 then { game: Outcome := Bank_Has_No_Hotels }
+            else
+              let paid = debit game.Current street.House_Price game in
+              let developed = update_title deed (set_development Hotel_Development) paid in
+              let stocked = change_bank bank_uses_hotel developed in
+              { stocked: Outcome := Hotel_Built deed }
+        | This (Advance_With_House count) ->
+            if game.Bank.Houses <= 0 then { game: Outcome := Bank_Has_No_Houses }
+            else
+              let paid = debit game.Current street.House_Price game in
+              let developed = update_title deed (set_development (Houses_Development count)) paid in
+              let stocked = change_bank bank_uses_house developed in
+              { stocked: Outcome := House_Built deed }
+  | otherwise -> { game: Outcome := Street_Required_For_Building deed }
+
+sell_building :: Property_Id -> Game -> Game := λdeed game.
+  deconstruct Board.property_at deed, find_title deed game into
+    This (Street_Property street), This title ->
+      if not (title.Owner = game.Current) then { game: Outcome := Street_Not_Owned deed }
+      else if title_development title < maximum (group_developments street.Group game) then { game: Outcome := Must_Sell_Evenly street.Group }
+      else
+        deconstruct Development.retreat (title_development title) into
+          Nope -> { game: Outcome := No_Building_To_Sell deed }
+        | This Retreat_By_Hotel ->
+            if game.Bank.Houses < 4 then { game: Outcome := Bank_Cannot_Exchange_Hotel }
+            else
+              let sold = update_title deed (set_development (Houses_Development House_Count.maximum)) game in
+              let paid = credit game.Current (street.House_Price / 2) sold in
+              let stocked = change_bank bank_receives_hotel paid in
+              { stocked: Outcome := Hotel_Sold deed }
+        | This (Retreat_By_House remaining) ->
+            let previous = perhaps Undeveloped Houses_Development remaining in
+            let sold = update_title deed (set_development previous) game in
+            let paid = credit game.Current (street.House_Price / 2) sold in
+            let stocked = change_bank bank_receives_house paid in
+            { stocked: Outcome := House_Sold deed }
+  | otherwise -> { game: Outcome := No_Sellable_Building deed }
+
+mortgage :: Property_Id -> Game -> Game := λdeed game.
+  deconstruct Board.property_at deed, find_title deed game into
+    This property, This title ->
+      if not (title.Owner = game.Current) then { game: Outcome := Property_Not_Owned deed }
+      else if title.Mortgaged then { game: Outcome := Property_Already_Mortgaged deed }
+      else
+        deconstruct property into
+          Street_Property street ->
+            if group_has_buildings street.Group game then { game: Outcome := Group_Buildings_Prevent_Mortgage street.Group }
+            else
+              let value = Property.mortgage_value property in
+              let changed = update_title deed (set_mortgaged true) game in
+              let received = credit game.Current value changed in
+              { received: Outcome := Property_Mortgaged deed value }
+        | otherwise ->
+            let value = Property.mortgage_value property in
+            let changed = update_title deed (set_mortgaged true) game in
+            let received = credit game.Current value changed in
+            { received: Outcome := Property_Mortgaged deed value }
+  | otherwise -> { game: Outcome := No_Deed_For_Property deed }
+
+redeem :: Property_Id -> Game -> Game := λdeed game.
+  deconstruct Board.property_at deed, find_title deed game into
+    This property, This title ->
+      let principal = Property.mortgage_value property in
+      let cost = principal + principal / 10 in
+      let player = current_player game in
+      if not (title.Owner = game.Current) then { game: Outcome := Property_Not_Owned deed }
+      else if not title.Mortgaged then { game: Outcome := Property_Not_Mortgaged deed }
+      else if player.Cash < cost then { game: Outcome := Cannot_Afford_Redemption cost }
+      else
+        let changed = update_title deed (set_mortgaged false) game in
+        let paid = debit game.Current cost changed in
+        { paid: Outcome := Property_Redeemed deed cost }
+  | otherwise -> { game: Outcome := Property_Not_Found deed }
+
+
+(* --------------------------------------------------------------- trading *)
+
+deed_is_in :: Property_Id -> List Property_Id -> Bool := λwanted deeds.
+  Perhaps.is_this_and (List.find (λdeed. deed = wanted) deeds) (const true)
+
+first_duplicate_deed :: List Property_Id -> Perhaps Property_Id := λdeeds.
+  deconstruct deeds into
+    Nil -> Nope
+  | Cons deed rest -> if deed_is_in deed rest then This deed else first_duplicate_deed rest
+
+first_unowned_deed :: Player_Id -> List Property_Id -> Game -> Perhaps Property_Id := λowner deeds game.
+  List.find (λdeed. not (owns owner deed game)) deeds
+
+missing_escape_card :: List Card_Source -> List Card_Source -> Perhaps Card_Source := λwanted held.
+  deconstruct wanted into
+    Nil -> Nope
+  | Cons source rest ->
+      let (removed, remaining) = List.remove_first_if (λcard. card = source) held in
+      deconstruct removed into
+        Nope -> This source
+      | This _ -> missing_escape_card rest remaining
+
+trade_blocked_group :: List Property_Id -> Game -> Perhaps Colour_Group := λdeeds game.
+  deconstruct deeds into
+    Nil -> Nope
+  | Cons deed rest ->
+      deconstruct Board.property_at deed into
+        This (Street_Property street) ->
+          if group_has_buildings street.Group game
+            then This street.Group
+            else trade_blocked_group rest game
+      | otherwise -> trade_blocked_group rest game
+
+trade_interest :: List Property_Id -> Game -> Int := λdeeds game.
+  List.fold_left
+    (λtotal deed.
+      deconstruct find_title deed game, Board.property_at deed into
+        This title, This property ->
+          if title.Mortgaged then total + Property.mortgage_value property / 10 else total
+      | otherwise -> total)
+    0 deeds
+
+trade_bundle_empty :: Trade_Bundle -> Bool := λbundle.
+  List.is_empty bundle.Trade_Titles and bundle.Trade_Cash = 0 and List.is_empty bundle.Trade_Escape_Cards
+
+normalize_trade :: Trade_Proposal -> Trade_Proposal := λproposal.
+  let offered_cash = max 0 (proposal.Trade_Offered.Trade_Cash - proposal.Trade_Requested.Trade_Cash) in
+  let requested_cash = max 0 (proposal.Trade_Requested.Trade_Cash - proposal.Trade_Offered.Trade_Cash) in
+  let offered =
+    { Trade_Titles := proposal.Trade_Offered.Trade_Titles
+      Trade_Cash := offered_cash
+      Trade_Escape_Cards := proposal.Trade_Offered.Trade_Escape_Cards
+    } :: Trade_Bundle
+  in
+  let requested =
+    { Trade_Titles := proposal.Trade_Requested.Trade_Titles
+      Trade_Cash := requested_cash
+      Trade_Escape_Cards := proposal.Trade_Requested.Trade_Escape_Cards
+    } :: Trade_Bundle
+  in
+  { Trade_Proposer := proposal.Trade_Proposer
+    Trade_Recipient := proposal.Trade_Recipient
+    Trade_Offered := offered
+    Trade_Requested := requested
+  }
+
+validate_trade_party :: Player -> Trade_Bundle -> Trade_Bundle -> Game -> Perhaps Trade_Error :=
+  λplayer given received game.
+    if given.Trade_Cash < 0 or received.Trade_Cash < 0 then This Trade_Negative_Cash else
+      deconstruct first_duplicate_deed given.Trade_Titles into
+        This deed -> This (Trade_Duplicate_Title deed)
+      | Nope ->
+          deconstruct first_unowned_deed player.Id given.Trade_Titles game into
+            This deed -> This (Trade_Title_Not_Owned player.Name deed)
+          | Nope ->
+              deconstruct trade_blocked_group given.Trade_Titles game into
+                This group -> This (Trade_Buildings_In_Group group)
+              | Nope ->
+                  deconstruct missing_escape_card given.Trade_Escape_Cards player.Escape_Cards into
+                    This source -> This (Trade_Escape_Card_Missing player.Name source)
+                  | Nope ->
+                      let interest = trade_interest received.Trade_Titles game in
+                      let cash_after = player.Cash - given.Trade_Cash + received.Trade_Cash - interest in
+                      if cash_after < 0
+                        then This (Trade_Insufficient_Cash player.Name (-cash_after))
+                        else Nope
+
+validate_trade :: Trade_Proposal -> Game -> Perhaps Trade_Error := λraw game.
+  let proposal = normalize_trade raw in
+  if proposal.Trade_Proposer = proposal.Trade_Recipient then This Trade_With_Self
+  else if trade_bundle_empty proposal.Trade_Offered and trade_bundle_empty proposal.Trade_Requested then This Trade_Empty
+  else
+    deconstruct find_player proposal.Trade_Proposer game, find_player proposal.Trade_Recipient game into
+      Nope, _ -> This (Trade_Player_Missing proposal.Trade_Proposer)
+    | _, Nope -> This (Trade_Player_Missing proposal.Trade_Recipient)
+    | This proposer, This recipient ->
+        if proposer.Bankrupt then This (Trade_Player_Bankrupt proposer.Name)
+        else if recipient.Bankrupt then This (Trade_Player_Bankrupt recipient.Name)
+        else
+          deconstruct validate_trade_party proposer proposal.Trade_Offered proposal.Trade_Requested game into
+            This problem -> This problem
+          | Nope -> validate_trade_party recipient proposal.Trade_Requested proposal.Trade_Offered game
+
+remove_escape_cards :: List Card_Source -> List Card_Source -> List Card_Source := λremoved held.
+  deconstruct removed into
+    Nil -> held
+  | Cons source rest ->
+      let (_, remaining) = List.remove_first_if (λcard. card = source) held in
+      remove_escape_cards rest remaining
+
+exchange_trade_cards :: Player_Id -> Trade_Proposal -> Player -> Player := λwanted proposal player.
+  if not (player.Id = wanted) then player
+  else if wanted = proposal.Trade_Proposer then
+    let cards =
+      List.append
+        proposal.Trade_Requested.Trade_Escape_Cards
+        (remove_escape_cards proposal.Trade_Offered.Trade_Escape_Cards player.Escape_Cards)
+    in { player: Escape_Cards := cards }
+  else
+    let cards =
+      List.append
+        proposal.Trade_Offered.Trade_Escape_Cards
+        (remove_escape_cards proposal.Trade_Requested.Trade_Escape_Cards player.Escape_Cards)
+    in { player: Escape_Cards := cards }
+
+trade_title_owner :: Trade_Proposal -> Title -> Title := λproposal title.
+  let owner =
+    if deed_is_in title.Deed proposal.Trade_Offered.Trade_Titles then proposal.Trade_Recipient
+    else if deed_is_in title.Deed proposal.Trade_Requested.Trade_Titles then proposal.Trade_Proposer
+    else title.Owner
+  in
+  deconstruct title.Kind into
+    Street_Title development ->
+      { Deed := title.Deed
+        Owner := owner
+        Kind := Street_Title development
+        Mortgaged := title.Mortgaged
+      }
+  | Fixed_Title ->
+      { Deed := title.Deed
+        Owner := owner
+        Kind := Fixed_Title
+        Mortgaged := title.Mortgaged
+      }
+
+execute_trade :: Trade_Proposal -> Game -> Game := λraw game.
+  let proposal = normalize_trade raw in
+  deconstruct validate_trade proposal game into
+    This problem -> { game: Outcome := Trade_Invalid problem }
+  | Nope ->
+      let proposer = Perhaps.expect "Monopoly invariant: trade proposer is absent" (find_player proposal.Trade_Proposer game) in
+      let recipient = Perhaps.expect "Monopoly invariant: trade recipient is absent" (find_player proposal.Trade_Recipient game) in
+      let cash_exchanged =
+        let after_offer =
+          if proposal.Trade_Offered.Trade_Cash = 0 then game
+          else settle_from proposal.Trade_Proposer (Player_Creditor proposal.Trade_Recipient) proposal.Trade_Offered.Trade_Cash game
+        in
+        if proposal.Trade_Requested.Trade_Cash = 0 then after_offer
+        else settle_from proposal.Trade_Recipient (Player_Creditor proposal.Trade_Proposer) proposal.Trade_Requested.Trade_Cash after_offer
+      in
+      let cards_exchanged =
+        let players =
+          List.map
+            (exchange_trade_cards proposal.Trade_Proposer proposal)
+            (List.map (exchange_trade_cards proposal.Trade_Recipient proposal) cash_exchanged.Players)
+        in { cash_exchanged: Players := players }
+      in
+      let titles_exchanged = { cards_exchanged: Titles := List.map (trade_title_owner proposal) cards_exchanged.Titles } in
+      let proposer_interest = trade_interest proposal.Trade_Requested.Trade_Titles game in
+      let recipient_interest = trade_interest proposal.Trade_Offered.Trade_Titles game in
+      let interest_paid = debit proposal.Trade_Recipient recipient_interest (debit proposal.Trade_Proposer proposer_interest titles_exchanged) in
+      { interest_paid: Outcome := Trade_Completed proposer.Name recipient.Name (proposer_interest + recipient_interest) }
+
+decline_trade :: Player_Id -> Game -> Game := λplayer game.
+  { game: Outcome := Trade_Declined (player_name player game) }
+
+
+(* -------------------------------------------------------- debt/bankruptcy *)
+
+resume_after_debt :: Debt_Continuation -> Game -> Game := λresume game.
+  deconstruct resume into
+    Debt_To_After_Roll -> after_landing game
+  | Debt_To_Before_Roll -> { game: Phase := Before_Roll }
+  | Debt_Move_From_Jail dice -> perform_move dice { game: Phase := Before_Roll }
+  | Debt_Continue_Payments plan -> run_payments plan game
+
+pay_debt :: Debt -> Game -> Game := λdebt game.
+  let player = Perhaps.expect "Monopoly invariant: debtor is absent" (find_player debt.Debtor game) in
+  if player.Cash < debt.Amount then { game: Outcome := Debt_Remains (debt.Amount - player.Cash) }
+  else
+    let settled = settle_from debt.Debtor debt.Creditor debt.Amount game in
+    let cleared = { settled: Outcome := Debt_Paid debt.Amount } in
+    resume_after_debt debt.Resume cleared
+
+return_building :: Bank -> Title -> Bank := λstock title.
+  deconstruct title_development title into
+    Undeveloped -> stock
+  | Houses_Development count -> { stock: Houses := stock.Houses + House_Count.number count }
+  | Hotel_Development -> { stock: Hotels := stock.Hotels + 1 }
+
+return_buildings :: List Title -> Bank -> Bank := λtitles bank.
+  List.fold_left return_building bank titles
+
+building_liquidation_value :: Title -> Int := λtitle.
+  deconstruct Board.property_at title.Deed, title_development title into
+    This (Street_Property street), Houses_Development count ->
+      House_Count.number count * street.House_Price / 2
+  | This (Street_Property street), Hotel_Development -> 5 * street.House_Price / 2
+  | otherwise -> 0
+
+liquidation_value :: List Title -> Int := λtitles.
+  List.fold_left (λtotal title. total + building_liquidation_value title) 0 titles
+
+clear_development :: Title -> Title := λtitle.
+  deconstruct title.Kind into
+    Street_Title _ -> { title: Kind := Street_Title Undeveloped }
+  | Fixed_Title -> title
+
+mortgage_interest :: List Title -> Int := λtitles.
+  List.fold_left
+    (λtotal title.
+      if title.Mortgaged then
+        total + perhaps 0 (λproperty. Property.mortgage_value property / 10) (Board.property_at title.Deed)
+      else total)
+    0 titles
+
+give_escape_cards :: List Card_Source -> Player -> Player := λcards player.
+  { player: Escape_Cards := List.append cards player.Escape_Cards }
+
+return_escape_cards :: List Card_Source -> Game -> Game := λcards game.
+  List.fold_left (λreturned source. return_escape_card source returned) game cards
+
+after_player_bankruptcy :: Debt -> Player -> Game -> Game := λdebt failed game.
+  deconstruct debt.Resume into
+    Debt_Continue_Payments plan -> run_payments plan game
+  | otherwise -> advance_turn { game: Current := failed.Id; Outcome := Player_Bankrupt failed.Name }
+
+bankrupt :: Debt -> Game -> Game := λdebt game.
+  let failed = Perhaps.expect "Monopoly invariant: bankrupt debtor is absent" (find_player debt.Debtor game) in
+  let holdings = titles_of debt.Debtor game in
+  let marked = update_player debt.Debtor mark_bankrupt game in
+  let liquidated =
+    { marked:
+        Bank := return_buildings holdings marked.Bank
+        Titles := List.map (λtitle. if title.Owner = debt.Debtor then clear_development title else title) marked.Titles
+    }
+  in
+  deconstruct debt.Creditor into
+    Player_Creditor recipient ->
+      let transferred =
+        { liquidated:
+            Titles := List.map (λtitle. if title.Owner = debt.Debtor then { title: Owner := recipient } else title) liquidated.Titles
+        }
+      in
+      let with_cards = update_player recipient (give_escape_cards failed.Escape_Cards) transferred in
+      let transferred_amount = failed.Cash + liquidation_value holdings in
+      let with_cash = credit recipient transferred_amount with_cards in
+      let transfer =
+        { Transfer_From := failed.Name
+          Transfer_To := player_name recipient game
+          Transfer_Amount := transferred_amount
+        } :: Player_Transfer
+      in
+      let with_transfer =
+        if transferred_amount <= 0 then with_cash
+        else { with_cash: Player_Transfers := List.append with_cash.Player_Transfers (List.singleton transfer) }
+      in
+      let interest = mortgage_interest holdings in
+      if interest <= 0 then after_player_bankruptcy debt failed with_transfer else
+        let completion =
+          deconstruct debt.Resume into
+            Debt_Continue_Payments plan -> Payments_Continue plan
+          | otherwise -> Payments_Advance_Turn failed.Id (Player_Bankrupt failed.Name)
+        in
+        let interest_payment = { Payer := recipient; Creditor := Bank_Creditor; Amount := interest } :: Payment in
+        let plan = { Payments := List.singleton interest_payment; Completion := completion } :: Payment_Plan in
+        run_payments plan with_transfer
+  | Bank_Creditor ->
+      let returned = return_escape_cards failed.Escape_Cards liquidated in
+      let deeds = List.map (λtitle. title.Deed) holdings in
+      let released =
+        { returned: Titles := List.filter (λtitle. not (title.Owner = debt.Debtor)) returned.Titles }
+      in
+      let completion =
+        deconstruct debt.Resume into
+          Debt_Continue_Payments plan -> Bankruptcy_Continue_Payments plan
+        | otherwise -> Bankruptcy_Advance_Turn failed.Id
+      in
+      deconstruct deeds into
+        Nil ->
+          deconstruct completion into
+            Bankruptcy_Advance_Turn bankrupt_player ->
+              advance_turn { released: Current := bankrupt_player; Outcome := Player_Bankrupt failed.Name }
+          | Bankruptcy_Continue_Payments plan -> run_payments plan released
+      | Cons first rest -> begin_estate_auction completion first rest released
+
+
+(* -------------------------------------------------------------- reducer API *)
+
+auction_actor :: Game -> Perhaps Player_Id := λgame.
+  deconstruct game.Phase into
+    Auctioning auction -> List.head auction.Bidders
+  | otherwise -> Nope
+
+management_actor :: Game -> Player_Id := λgame.
+  perhaps game.Current id (auction_actor game)
+
+command_allowed_while_managing :: Command -> Game -> Game := λcommand game.
+  deconstruct command into
+    Build_House deed -> build deed game
+  | Sell_House deed -> sell_building deed game
+  | Mortgage deed -> mortgage deed game
+  | Redeem deed -> redeem deed game
+  | Execute_Trade proposal -> execute_trade proposal game
+  | Decline_Trade player -> decline_trade player game
+  | Show_Board -> game
+  | Show_Status -> game
+  | Show_Help -> game
+  | Quit_Game -> { game: Quit := true }
+  | Invalid_Input problem -> { game: Outcome := Input_Rejected problem }
+  | otherwise -> { game: Outcome := Command_Not_Allowed }
+
+manage_during_auction :: Player_Id -> Auction -> Command -> Game -> Game := λactor auction command game.
+  let managed = command_allowed_while_managing command { game: Current := actor } in
+  { managed: Current := game.Current; Phase := Auctioning auction }
+
+apply_transition :: Command -> Game -> Game := λcommand game.
+  deconstruct game.Phase into
+    Finished _ ->
+      deconstruct command into Quit_Game -> { game: Quit := true } | otherwise -> game
+  | Before_Roll ->
+      deconstruct command into
+        Roll_Dice -> roll_command game
+      | Pay_Jail_Fine ->
+          deconstruct (current_player game).Jail into
+            Free -> { game: Outcome := Not_In_Jail }
+          | In_Jail _ ->
+              let player = current_player game in
+              if player.Cash >= standard_rules.Jail_Fine then
+                let released = update_player game.Current pay_jail_and_free game in
+                { released: Outcome := Jail_Fine_Paid standard_rules.Jail_Fine }
+              else
+                let released = update_player game.Current free_player game in
+                charge Bank_Creditor standard_rules.Jail_Fine
+                  (Jail_Fine_Due standard_rules.Jail_Fine) Debt_To_Before_Roll released
+      | Use_Escape_Card ->
+          let player = current_player game in
+          deconstruct player.Jail into
+            Free -> { game: Outcome := Not_In_Jail }
+          | In_Jail _ ->
+              deconstruct player.Escape_Cards into
+                Nil -> { game: Outcome := Escape_Card_Missing }
+              | Cons source _ ->
+                let released = update_player game.Current use_escape_card game in
+                let returned = return_escape_card source released in
+                { returned: Outcome := Escape_Card_Used }
+      | otherwise -> command_allowed_while_managing command game
+  | Offering deed ->
+      deconstruct command into
+        Buy_Property -> buy_offered deed game
+      | Decline_Property -> begin_auction deed game
+      | otherwise -> command_allowed_while_managing command game
+  | Auctioning auction ->
+      deconstruct command into
+        Bid amount -> auction_bid amount auction game
+      | Pass_Auction -> auction_pass auction game
+      | Sell_House _ -> manage_during_auction (management_actor game) auction command game
+      | Mortgage _ -> manage_during_auction (management_actor game) auction command game
+      | Redeem _ -> manage_during_auction (management_actor game) auction command game
+      | Show_Board -> game
+      | Show_Status -> game
+      | Show_Help -> game
+      | Quit_Game -> { game: Quit := true }
+      | otherwise -> { game: Outcome := Auction_Command_Not_Allowed }
+  | After_Roll ->
+      deconstruct command into
+        End_Turn -> advance_turn game
+      | otherwise -> command_allowed_while_managing command game
+  | Paying debt ->
+      deconstruct command into
+        Pay_Debt -> pay_debt debt game
+      | Declare_Bankruptcy -> bankrupt debt game
+      | Sell_House deed -> sell_building deed game
+      | Mortgage deed -> mortgage deed game
+      | Execute_Trade proposal -> execute_trade proposal game
+      | Decline_Trade player -> decline_trade player game
+      | Show_Board -> game
+      | Show_Status -> game
+      | Show_Help -> game
+      | Quit_Game -> { game: Quit := true }
+      | otherwise -> { game: Outcome := Debt_Command_Required }
+
+loggable_command :: Command -> Bool := λcommand.
+  deconstruct command into
+    Roll_Dice -> true
+  | Buy_Property -> true
+  | Decline_Property -> true
+  | Bid _ -> true
+  | Pass_Auction -> true
+  | Build_House _ -> true
+  | Sell_House _ -> true
+  | Mortgage _ -> true
+  | Redeem _ -> true
+  | Execute_Trade _ -> true
+  | Decline_Trade _ -> true
+  | Pay_Debt -> true
+  | Declare_Bankruptcy -> true
+  | Pay_Jail_Fine -> true
+  | Use_Escape_Card -> true
+  | otherwise -> false
+
+command_actor :: Game -> Player_Id := λgame.
+  perhaps game.Current id (auction_actor game)
+
+apply_logged :: Command -> Game -> Game := λcommand game.
+  let actor = command_actor game in
+  let prepared = { game: Player_Transfers := Nil } in
+  let transitioned = apply_transition command prepared in
+  if not (loggable_command command) then transitioned else
+    let player = Perhaps.expect "Monopoly invariant: command actor is absent" (find_player actor game) in
+    let position =
+      deconstruct find_player actor transitioned into
+        This updated -> updated.Position
+      | Nope -> player.Position
+    in
+    let entry =
+      { Log_Actor := player.Id
+        Log_Turn_Player := game.Current
+        Log_Command := command
+        Log_Result := transitioned.Outcome
+        Log_Dice := transitioned.Last_Roll
+        Log_From_Position := player.Position
+        Log_Position := position
+        Log_Cards := transitioned.Pending_Cards
+        Log_Transfers := transitioned.Player_Transfers
+      } :: Game_Log_Entry
+    in { transitioned: Log := Cons entry transitioned.Log }
+
+apply :: Command -> Game -> Game := λcommand game.
+  deconstruct command into
+    Dismiss_Card -> { game: Pending_Cards := List.tail game.Pending_Cards }
+  | otherwise ->
+      (* A revealed card is part of turn execution, not merely a view concern.  No
+         later command may overtake it before its explicit dismissal. *)
+      deconstruct game.Pending_Cards into
+        Cons _ _ -> game
+      | Nil -> apply_logged command game

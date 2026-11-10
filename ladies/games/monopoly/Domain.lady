@@ -1,0 +1,579 @@
+(* The domain vocabulary for a game of Swedish Monopoly.
+
+   Primitive integers are deliberately wrapped where their meanings differ.  A board
+   position is not a player id, and neither is a property id.  Invalid combinations
+   (such as putting houses on a station) are kept out of the data model by the Property
+   sum type. *)
+
+Property_Id ::= Property_Id Int
+Player_Id   ::= Player_Id Int
+Player_Name ::= Player_Name Text
+
+Npc_Strategy ::= Cautious_Npc | Balanced_Npc | Bold_Npc
+
+Player_Control ::= Human_Control | Npc_Control Npc_Strategy
+
+Card_Source ::= Chance_Deck | Community_Deck
+
+witness Eq Card_Source :=
+  { eq := λleft right.
+      deconstruct left, right into
+        Chance_Deck, Chance_Deck -> true
+      | Community_Deck, Community_Deck -> true
+      | otherwise -> false
+  }
+
+Player_Setup ::=
+  { Setup_Name    :: Player_Name
+    Setup_Control :: Player_Control
+  }
+
+witness Eq Property_Id :=
+  { eq := λ(Property_Id left) (Property_Id right). left = right }
+
+witness Eq Player_Id :=
+  { eq := λ(Player_Id left) (Player_Id right). left = right }
+
+module Property_Id:
+  number :: Property_Id -> Int := λ(Property_Id number). number
+
+module Player_Id:
+  number :: Player_Id -> Int := λ(Player_Id number). number
+
+
+Colour_Group ::=
+    Brown
+  | Light_Blue
+  | Pink
+  | Orange
+  | Red_Group
+  | Yellow_Group
+  | Green_Group
+  | Dark_Blue
+
+witness Eq Colour_Group :=
+  { eq := λleft right.
+      deconstruct left, right into
+        Brown, Brown -> true
+      | Light_Blue, Light_Blue -> true
+      | Pink, Pink -> true
+      | Orange, Orange -> true
+      | Red_Group, Red_Group -> true
+      | Yellow_Group, Yellow_Group -> true
+      | Green_Group, Green_Group -> true
+      | Dark_Blue, Dark_Blue -> true
+      | otherwise -> false
+  }
+
+Rent_Schedule ::=
+  { Bare_Rent  :: Int
+    House_Rents :: Array Int
+    Hotel_Rent :: Int
+  }
+
+Street ::=
+  { Street_Id  :: Property_Id
+    Street_Name :: Text
+    Group       :: Colour_Group
+    Price       :: Int
+    House_Price :: Int
+    Rent        :: Rent_Schedule
+  }
+
+Station ::=
+  { Station_Id   :: Property_Id
+    Station_Name :: Text
+    Price        :: Int
+  }
+
+Utility_Kind ::= Electricity | Water
+
+Utility ::=
+  { Utility_Id   :: Property_Id
+    Utility_Name :: Text
+    Kind         :: Utility_Kind
+    Price        :: Int
+  }
+
+Property ::= Street_Property Street | Station_Property Station | Utility_Property Utility
+
+module Property:
+  id :: Property -> Property_Id := λproperty.
+    deconstruct property into
+      Street_Property street -> street.Street_Id
+    | Station_Property station -> station.Station_Id
+    | Utility_Property utility -> utility.Utility_Id
+
+  name :: Property -> Text := λproperty.
+    deconstruct property into
+      Street_Property street -> street.Street_Name
+    | Station_Property station -> station.Station_Name
+    | Utility_Property utility -> utility.Utility_Name
+
+  price :: Property -> Int := λproperty.
+    deconstruct property into
+      Street_Property street -> street.Price
+    | Station_Property station -> station.Price
+    | Utility_Property utility -> utility.Price
+
+  mortgage_value :: Property -> Int := λproperty. price property / 2
+
+
+Space ::=
+    Go
+  | Property_Space Property
+  | Community_Chest
+  | Chance
+  | Income_Tax
+  | Luxury_Tax
+  | Jail_Visit
+  | Free_Parking
+  | Go_To_Jail
+
+Board_Square ::=
+  { Position :: Int
+    Space    :: Space
+  }
+
+
+Jail_State ::= Free | In_Jail Int
+
+Player ::=
+  { Id       :: Player_Id
+    Name     :: Player_Name
+    Control  :: Player_Control
+    Cash     :: Int
+    Position :: Int
+    Jail     :: Jail_State
+    Escape_Cards :: List Card_Source
+    Bankrupt :: Bool
+  }
+
+Trade_Bundle ::=
+  { Trade_Titles       :: List Property_Id
+    Trade_Cash         :: Int
+    Trade_Escape_Cards :: List Card_Source
+  }
+
+module Trade_Bundle:
+  empty :: Trade_Bundle :=
+    { Trade_Titles := Nil
+      Trade_Cash := 0
+      Trade_Escape_Cards := Nil
+    }
+
+Trade_Proposal ::=
+  { Trade_Proposer :: Player_Id
+    Trade_Recipient :: Player_Id
+    Trade_Offered  :: Trade_Bundle
+    Trade_Requested :: Trade_Bundle
+  }
+
+Trade_Decision ::=
+    Accept_Trade
+  | Reject_Trade
+  | Counter_Trade Trade_Proposal
+
+Trade_Error ::=
+    Trade_With_Self
+  | Trade_Player_Missing Player_Id
+  | Trade_Player_Bankrupt Player_Name
+  | Trade_Empty
+  | Trade_Negative_Cash
+  | Trade_Insufficient_Cash Player_Name Int
+  | Trade_Title_Not_Owned Player_Name Property_Id
+  | Trade_Duplicate_Title Property_Id
+  | Trade_Buildings_In_Group Colour_Group
+  | Trade_Escape_Card_Missing Player_Name Card_Source
+
+opaque House_Count ::= House_Count Int
+
+Development ::=
+    Undeveloped
+  | Houses_Development House_Count
+  | Hotel_Development
+
+Development_Advance ::=
+    Advance_With_House House_Count
+  | Advance_With_Hotel
+
+Development_Retreat ::=
+    Retreat_By_House (Perhaps House_Count)
+  | Retreat_By_Hotel
+
+module House_Count:
+  first :: House_Count := House_Count 1
+  maximum :: House_Count := House_Count 4
+
+  number :: House_Count -> Int := λ(House_Count count). count
+
+  index :: House_Count -> Int := λ(House_Count count). count - 1
+
+  next :: House_Count -> Perhaps House_Count := λ(House_Count count).
+    if count < 4 then This (House_Count (count + 1)) else Nope
+
+  previous :: House_Count -> Perhaps House_Count := λ(House_Count count).
+    if count > 1 then This (House_Count (count - 1)) else Nope
+
+witness Eq House_Count :=
+  { eq := λleft right. House_Count.number left = House_Count.number right }
+
+witness Ord House_Count :=
+  { compare := λleft right. compare (House_Count.number left) (House_Count.number right) }
+
+module Development:
+  advance :: Development -> Perhaps Development_Advance := λdevelopment.
+    deconstruct development into
+      Undeveloped -> This (Advance_With_House House_Count.first)
+    | Houses_Development count ->
+        deconstruct House_Count.next count into
+          This next -> This (Advance_With_House next)
+        | Nope -> This Advance_With_Hotel
+    | Hotel_Development -> Nope
+
+  retreat :: Development -> Perhaps Development_Retreat := λdevelopment.
+    deconstruct development into
+      Undeveloped -> Nope
+    | Houses_Development count -> This (Retreat_By_House (House_Count.previous count))
+    | Hotel_Development -> This Retreat_By_Hotel
+
+  has_buildings :: Development -> Bool := λdevelopment.
+    deconstruct development into Undeveloped -> false | otherwise -> true
+
+witness Eq Development :=
+  { eq := λleft right.
+      deconstruct left, right into
+        Undeveloped, Undeveloped -> true
+      | Houses_Development left_count, Houses_Development right_count -> left_count = right_count
+      | Hotel_Development, Hotel_Development -> true
+      | otherwise -> false
+  }
+
+witness Ord Development :=
+  { compare := λleft right.
+      deconstruct left, right into
+        Undeveloped, Undeveloped -> Equal
+      | Undeveloped, _ -> Less
+      | _, Undeveloped -> Greater
+      | Houses_Development left_count, Houses_Development right_count -> compare left_count right_count
+      | Houses_Development _, Hotel_Development -> Less
+      | Hotel_Development, Houses_Development _ -> Greater
+      | Hotel_Development, Hotel_Development -> Equal
+  }
+
+Title_Kind ::= Street_Title Development | Fixed_Title
+
+Title ::=
+  { Deed       :: Property_Id
+    Owner      :: Player_Id
+    Kind       :: Title_Kind
+    Mortgaged  :: Bool
+  }
+
+Bank ::=
+  { Houses :: Int
+    Hotels :: Int
+  }
+
+Dice ::=
+  { First  :: Int
+    Second :: Int
+  }
+
+module Dice:
+  total :: Dice -> Int := λdice. dice.First + dice.Second
+  doubles :: Dice -> Bool := λdice. dice.First = dice.Second
+
+
+Creditor ::= Bank_Creditor | Player_Creditor Player_Id
+
+Payment ::=
+  { Payer    :: Player_Id
+    Creditor :: Creditor
+    Amount   :: Int
+  }
+
+Payment_Completion ::=
+    Payments_After_Landing Player_Id Game_Outcome
+  | Payments_Advance_Turn Player_Id Game_Outcome
+  | Payments_Continue Payment_Plan
+
+Payment_Plan ::=
+  { Payments   :: List Payment
+    Completion :: Payment_Completion
+  }
+
+Debt_Continuation ::=
+    Debt_To_After_Roll
+  | Debt_To_Before_Roll
+  | Debt_Move_From_Jail Dice
+  | Debt_Continue_Payments Payment_Plan
+
+Debt ::=
+  { Debtor   :: Player_Id
+    Creditor :: Creditor
+    Amount   :: Int
+    Reason   :: Game_Outcome
+    Resume   :: Debt_Continuation
+  }
+
+Auction_Continuation ::=
+    Auction_After_Landing
+  | Auction_Estate Bankruptcy_Continuation (List Property_Id)
+
+Bankruptcy_Continuation ::=
+    Bankruptcy_Advance_Turn Player_Id
+  | Bankruptcy_Continue_Payments Payment_Plan
+
+Auction ::=
+  { Property :: Property_Id
+    Bidders  :: List Player_Id
+    Leader   :: Perhaps Player_Id
+    Top_Bid  :: Int
+    Continue :: Auction_Continuation
+  }
+
+Turn_Phase ::=
+    Before_Roll
+  | Offering Property_Id
+  | Auctioning Auction
+  | After_Roll
+  | Paying Debt
+  | Finished Player_Id
+
+Rules ::=
+  { Starting_Cash       :: Int
+    Salary              :: Int
+    Income_Tax_Amount   :: Int
+    Luxury_Tax_Amount   :: Int
+    Jail_Fine           :: Int
+    Maximum_Jail_Turns  :: Int
+    Houses_In_Bank      :: Int
+    Hotels_In_Bank      :: Int
+  }
+
+Game_Log_Entry ::=
+  { Log_Actor         :: Player_Id
+    Log_Turn_Player   :: Player_Id
+    Log_Command       :: Command
+    Log_Result        :: Game_Outcome
+    Log_Dice          :: Perhaps Dice
+    Log_From_Position :: Int
+    Log_Position      :: Int
+    Log_Cards         :: List Card_Reveal
+    Log_Transfers     :: List Player_Transfer
+  }
+
+Player_Transfer ::=
+  { Transfer_From   :: Player_Name
+    Transfer_To     :: Player_Name
+    Transfer_Amount :: Int
+  }
+
+Game ::=
+  { Players       :: List Player
+    Titles        :: List Title
+    Bank          :: Bank
+    Current       :: Player_Id
+    Phase         :: Turn_Phase
+    Doubles_Rolled :: Int
+    Last_Roll     :: Perhaps Dice
+    Random        :: LCG
+    Chance_Cards  :: Chance_Card_Deck
+    Community_Cards :: Community_Card_Deck
+    Outcome       :: Game_Outcome
+    Pending_Cards :: List Card_Reveal
+    Player_Transfers :: List Player_Transfer
+    Log           :: List Game_Log_Entry
+    Quit          :: Bool
+  }
+
+
+Card_Kind ::=
+    Advance_To_Go_Card
+  | Advance_To_Norrmalmstorg_Card
+  | Advance_To_Stureplan_Card
+  | Advance_To_Eriksgatan_Card
+  | Advance_To_Nearest_Station_Card
+  | Advance_To_Nearest_Utility_Card
+  | Move_Back_Three_Card
+  | Go_To_Jail_Card_Kind
+  | Bank_Dividend_Card
+  | Chance_School_Fee_Card
+  | Speeding_Fine_Card
+  | Chance_Repairs_Card
+  | Crossword_Prize_Card
+  | Pay_Each_Player_Card
+  | Escape_Jail_Card
+  | Bank_Error_Card
+  | Doctor_Fee_Card
+  | Stock_Sale_Card
+  | Holiday_Fund_Card
+  | Tax_Refund_Card
+  | Birthday_Card
+  | Life_Insurance_Card
+  | Hospital_Fee_Card
+  | Community_School_Fee_Card
+  | Consultancy_Fee_Card
+  | Community_Repairs_Card
+  | Beauty_Contest_Card
+  | Inheritance_Card
+
+Chance_Card ::=
+    Chance_Advance_To_Go
+  | Chance_Advance_To_Norrmalmstorg
+  | Chance_Advance_To_Stureplan
+  | Chance_Advance_To_Eriksgatan
+  | Chance_Advance_To_Nearest_Station
+  | Chance_Advance_To_Nearest_Utility
+  | Chance_Move_Back_Three
+  | Chance_Go_To_Jail
+  | Chance_Bank_Dividend
+  | Chance_School_Fee
+  | Chance_Speeding_Fine
+  | Chance_Repairs
+  | Chance_Crossword_Prize
+  | Chance_Pay_Each_Player
+  | Chance_Escape_Jail
+
+Community_Card ::=
+    Community_Advance_To_Go
+  | Community_Bank_Error
+  | Community_Doctor_Fee
+  | Community_Stock_Sale
+  | Community_Go_To_Jail
+  | Community_Holiday_Fund
+  | Community_Tax_Refund
+  | Community_Birthday
+  | Community_Life_Insurance
+  | Community_Hospital_Fee
+  | Community_School_Fee
+  | Community_Consultancy_Fee
+  | Community_Repairs
+  | Community_Beauty_Contest
+  | Community_Inheritance
+  | Community_Escape_Jail
+
+(* Non-empty by construction: drawing a card is total, and the drawn card moves to the
+   bottom of the same shuffled queue. *)
+Chance_Card_Deck ::= Chance_Card_Deck (List1 Chance_Card)
+Community_Card_Deck ::= Community_Card_Deck (List1 Community_Card)
+
+Card_Reveal ::=
+  { Reveal_Source   :: Card_Source
+    Reveal_Card     :: Card_Kind
+    Reveal_Position :: Int
+  }
+
+(* A rule transition records structured facts.  Swedish prose belongs to the Display
+   witness in the presentation module, not to the reducer. *)
+Game_Outcome ::=
+    Awaiting_Roll
+  | Game_Resumed
+  | Player_Won Player_Name
+  | Turn_Started Player_Name
+  | Extra_Roll Game_Outcome
+  | Payment_Required Game_Outcome Int
+  | Card_Applied Card_Kind
+  | Card_Received Card_Kind Int
+  | Card_Total Card_Kind Int
+  | Invalid_Board_Position Int
+  | Landed_On_Go
+  | Visiting_Jail
+  | Free_Parking_Visited
+  | Sent_To_Jail_By_Square
+  | Income_Tax_Due Int
+  | Luxury_Tax_Due Int
+  | Property_Available Property_Id
+  | Landed_On_Own_Property Property_Id
+  | Landed_On_Mortgaged_Property Property_Id
+  | Rent_Required Int Player_Name
+  | Dice_Rolled Dice
+  | Sent_To_Jail_By_Doubles
+  | Escaped_Jail_By_Doubles
+  | Forced_Jail_Fine_Paid Int
+  | Forced_Jail_Fine_Due Int
+  | Waiting_In_Jail Int
+  | Property_Not_Found Property_Id
+  | Cannot_Afford_Property Property_Id
+  | Property_Purchased Property_Id Int
+  | Auction_Started Property_Id
+  | Auction_Without_Bids Property_Id
+  | Auction_Leader_Unable_To_Pay Player_Name Int
+  | Auction_Won Player_Name Property_Id Int
+  | Bid_Must_Exceed Int
+  | Bid_Exceeds_Cash Player_Name Int
+  | Bid_Placed Player_Name Int
+  | Bid_Passed Player_Name
+  | Street_Not_Owned Property_Id
+  | Monopoly_Required Colour_Group
+  | Mortgaged_Group_Prevents_Building Colour_Group
+  | Hotel_Already_Built Property_Id
+  | Must_Build_Evenly Colour_Group
+  | Cannot_Afford_Building Property_Id
+  | Bank_Has_No_Houses
+  | Bank_Has_No_Hotels
+  | Hotel_Built Property_Id
+  | House_Built Property_Id
+  | Street_Required_For_Building Property_Id
+  | No_Building_To_Sell Property_Id
+  | Must_Sell_Evenly Colour_Group
+  | Bank_Cannot_Exchange_Hotel
+  | Hotel_Sold Property_Id
+  | House_Sold Property_Id
+  | No_Sellable_Building Property_Id
+  | Property_Not_Owned Property_Id
+  | Property_Already_Mortgaged Property_Id
+  | Group_Buildings_Prevent_Mortgage Colour_Group
+  | Property_Mortgaged Property_Id Int
+  | No_Deed_For_Property Property_Id
+  | Property_Not_Mortgaged Property_Id
+  | Cannot_Afford_Redemption Int
+  | Property_Redeemed Property_Id Int
+  | Trade_Completed Player_Name Player_Name Int
+  | Trade_Declined Player_Name
+  | Trade_Invalid Trade_Error
+  | Debt_Remains Int
+  | Debt_Paid Int
+  | Player_Bankrupt Player_Name
+  | Input_Rejected Input_Error
+  | Command_Not_Allowed
+  | Not_In_Jail
+  | Jail_Fine_Paid Int
+  | Jail_Fine_Due Int
+  | Escape_Card_Missing
+  | Escape_Card_Used
+  | Auction_Command_Not_Allowed
+  | Debt_Command_Required
+
+
+Input_Error ::=
+    Unknown_Key Text
+  | Invalid_Amount
+  | Unsupported_Key
+
+Command ::=
+    Roll_Dice
+  | Buy_Property
+  | Decline_Property
+  | Bid Int
+  | Pass_Auction
+  | End_Turn
+  | Build_House Property_Id
+  | Sell_House Property_Id
+  | Mortgage Property_Id
+  | Redeem Property_Id
+  | Execute_Trade Trade_Proposal
+  | Decline_Trade Player_Id
+  | Pay_Debt
+  | Declare_Bankruptcy
+  | Pay_Jail_Fine
+  | Use_Escape_Card
+  | Dismiss_Card
+  | Show_Board
+  | Show_Status
+  | Show_Help
+  | Quit_Game
+  | Invalid_Input Input_Error
+
+module Board.

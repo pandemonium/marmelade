@@ -167,7 +167,7 @@ coin    :: Style := Style.fg Yellow
    `let*` because that is what sequencing is now -- there is no second vocabulary. *)
 
 run_of :: Int -> Char -> Text := λn glyph.
-  List.concat (List.tabulate (max n 0) (λ_. "`glyph`"))
+  List.concat_texts (List.tabulate (max n 0) (λ_. "`glyph`"))
 
 gauge :: Style -> Int -> Int -> Markup := λstyle value limit.
   let filled = if limit <= 0 then 0 else (value * 20) / limit in

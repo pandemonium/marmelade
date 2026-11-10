@@ -1,0 +1,265 @@
+use Stdlib.
+use Domain.Board.Rules.
+
+setup :: Player_Name -> Player_Setup := λname.
+  { Setup_Name := name; Setup_Control := Human_Control }
+
+assert :: Text -> Bool -> Bool := λmessage condition.
+  if condition then true else omg_wtf_bbq "Monopoly rule regression: `message`"
+
+cash_of :: Player_Id -> Game -> Int := λplayer game.
+  (Perhaps.expect "Monopoly test player is absent" (Rules.find_player player game)).Cash
+
+two_player_game :: Int -> Game := λseed.
+  Rules.new_game (from [setup (Player_Name "Ada"); setup (Player_Name "Bertil")]) seed
+
+payment_transfer_test :: Unit -> Bool := λ_.
+  let first = Player_Id 1 in
+  let second = Player_Id 2 in
+  let game = two_player_game 17 in
+  let payment = { Payer := first; Creditor := Player_Creditor second; Amount := 50 } :: Payment in
+  let plan =
+    { Payments := List.singleton payment
+      Completion := Payments_After_Landing first (Card_Total Pay_Each_Player_Card 50)
+    } :: Payment_Plan
+  in
+  let result = Rules.run_payments plan game
+  in
+  let debited = assert "a payment debits its payer" (cash_of first result = 1450) in
+  let credited = assert "a payment credits its recipient" (cash_of second result = 1550) in
+  let transfer_recorded =
+    deconstruct result.Player_Transfers into
+      Cons transfer Nil -> transfer.Transfer_Amount = 50
+    | otherwise -> false
+  in
+  let recorded = assert "a payment records its direction" transfer_recorded
+  in debited and credited and recorded
+
+card_transfer_test :: Unit -> Bool := λ_.
+  let first = Player_Id 1 in
+  let second = Player_Id 2 in
+  let paid = Rules.apply_card_with id Chance_Deck Pay_Each_Player_Card (two_player_game 29) in
+  let received = Rules.apply_card_with id Community_Deck Birthday_Card (two_player_game 31) in
+  let paid_correctly = assert "pay-each transfers money to the other player" (cash_of first paid = 1450 and cash_of second paid = 1550) in
+  let received_correctly = assert "birthday collection debits the other player" (cash_of first received = 1510 and cash_of second received = 1490) in
+  let has_directions = List.length paid.Player_Transfers = 1 and List.length received.Player_Transfers = 1 in
+  let directions_recorded = assert "card transfers record both directions" has_directions
+  in paid_correctly and received_correctly and directions_recorded
+
+escape_card_custody_test :: Unit -> Bool := λ_.
+  let cards =
+    { Head := Chance_Escape_Jail
+      Tail := from [Chance_Advance_To_Go; Chance_Move_Back_Three]
+    } :: List1 Chance_Card
+  in
+  let deck = Chance_Card_Deck cards
+  in
+  let (drawn, remaining) = Rules.draw_chance deck in
+  let Chance_Card_Deck cards = remaining in
+  let is_escape = deconstruct drawn into Escape_Jail_Card -> true | otherwise -> false in
+  let returned_base = two_player_game 19 in
+  let returned_game = Rules.return_escape_card Chance_Deck { returned_base: Chance_Cards := remaining } in
+  let Chance_Card_Deck returned = returned_game.Chance_Cards in
+  let identified = assert "the drawn escape card has the public card identity" is_escape in
+  let removed = assert "a held escape card is removed from its deck" (List.length cards.Tail = 1) in
+  let restored = assert "returning the card restores it to the same deck" (List.length returned.Tail = 2) in
+  identified and removed and restored
+
+phase_payload_test :: Unit -> Bool := λ_.
+  let game = two_player_game 23 in
+  let debt =
+    { Debtor := Player_Id 1
+      Creditor := Bank_Creditor
+      Amount := 2000
+      Reason := Income_Tax_Due 2000
+      Resume := Debt_To_After_Roll
+    }
+  in
+  let paying = { game: Phase := Paying debt } in
+  let carries_debt = deconstruct paying.Phase into Paying carried -> carried.Amount = 2000 | otherwise -> false in
+  assert "the paying phase carries the debt" carries_debt
+
+bankruptcy_auction_test :: Unit -> Bool := λ_.
+  let debtor = Player_Id 1 in
+  let property = Perhaps.expect "Monopoly test property is absent" (Board.property_at (Property_Id 1)) in
+  let title = Rules.new_title property debtor in
+  let debt =
+    { Debtor := debtor
+      Creditor := Bank_Creditor
+      Amount := 2000
+      Reason := Income_Tax_Due 2000
+      Resume := Debt_To_After_Roll
+    } :: Debt
+  in
+  let base = two_player_game 37 in
+  let game = { base: Titles := List.singleton title; Phase := Paying debt } in
+  let result = Rules.bankrupt debt game in
+  let estate_auction =
+    deconstruct result.Phase into
+      Auctioning auction -> auction.Property = Property_Id 1
+    | otherwise -> false
+  in
+  let failed = Perhaps.expect "Monopoly test debtor disappeared" (Rules.find_player debtor result) in
+  let auctioned = assert "bank-owned bankruptcy starts an estate auction" estate_auction in
+  let marked = assert "bankruptcy marks the debtor" failed.Bankrupt in
+  let returned = assert "the bank takes the title before auction" (List.is_empty result.Titles) in
+  auctioned and marked and returned
+
+auction_financing_test :: Unit -> Bool := λ_.
+  let bidder = Player_Id 1 in
+  let station = Perhaps.expect "Monopoly test station is absent" (Board.property_at (Property_Id 5)) in
+  let title = Rules.new_title station bidder in
+  let auction =
+    { Property := Property_Id 1
+      Bidders := from [bidder; Player_Id 2]
+      Leader := Nope
+      Top_Bid := 0
+      Continue := Auction_After_Landing
+    } :: Auction
+  in
+  let base = two_player_game 41 in
+  let game = { base: Titles := List.singleton title; Phase := Auctioning auction } in
+  let result = Rules.apply (Mortgage (Property_Id 5)) game in
+  let auction_continues = deconstruct result.Phase into Auctioning _ -> true | otherwise -> false in
+  let financed = assert "the active bidder may mortgage during an auction" (cash_of bidder result = 1600) in
+  let continued = assert "asset management preserves the auction" auction_continues in
+  financed and continued
+
+first_house_test :: Unit -> Bool := λ_.
+  let owner = Player_Id 1 in
+  let first_deed = Property_Id 1 in
+  let first_property = Perhaps.expect "Monopoly test property 1 is absent" (Board.property_at first_deed) in
+  let second_property = Perhaps.expect "Monopoly test property 3 is absent" (Board.property_at (Property_Id 3)) in
+  let first_title = Rules.new_title first_property owner in
+  let second_title = Rules.new_title second_property owner in
+  let base = two_player_game 43 in
+  let monopoly = { base: Titles := Cons first_title (Cons second_title Nil) } in
+  let title = Perhaps.expect "Monopoly test title is absent" (Rules.find_title first_deed monopoly) in
+  let owned = assert "the build deed belongs to the current player" (title.Owner = monopoly.Current) in
+  let complete = assert "the brown group is a complete monopoly" (Rules.owns_monopoly owner Brown monopoly) in
+  let clear = assert "the brown group has no mortgages" (Rules.none_mortgaged (Board.property_ids_in Brown) monopoly) in
+  let even = assert "an undeveloped brown street is at the group minimum" (not (Rules.title_development title > Rules.minimum (Rules.group_developments Brown monopoly))) in
+  let affordable = assert "the first house is affordable" ((Rules.current_player monopoly).Cash >= 50) in
+  let advances =
+    assert "undeveloped advances to the first house"
+      (deconstruct Development.advance (Rules.title_development title) into
+        This (Advance_With_House count) -> House_Count.number count = 1
+      | otherwise -> false)
+  in
+  let directly_developed = Rules.set_development (Houses_Development House_Count.first) title in
+  let setter_works =
+    assert "setting title development preserves the new house count"
+      (deconstruct Rules.title_development directly_developed into
+        Houses_Development count -> House_Count.number count = 1
+      | otherwise -> false)
+  in
+  let result = Rules.apply (Build_House first_deed) monopoly in
+  let built =
+    deconstruct Rules.development_of first_deed result into
+      Houses_Development count -> House_Count.number count = 1
+    | otherwise -> false
+  in
+  let outcome =
+    deconstruct result.Outcome into
+      House_Built deed -> deed = first_deed
+    | otherwise -> false
+  in
+  let outcome_recorded = assert "the first house records its typed outcome" outcome in
+  let development_changed = assert "the first house advances an undeveloped street" built in
+  let cash_debited = assert "the first house debits its purchase price" (cash_of owner result = 1450) in
+  let stock_decremented = assert "the first house leaves the bank" (result.Bank.Houses = 31) in
+  owned and complete and clear and even and affordable and advances and setter_works and development_changed and cash_debited and stock_decremented and outcome_recorded
+
+trade_test :: Unit -> Bool := λ_.
+  let first = Player_Id 1 in
+  let second = Player_Id 2 in
+  let first_deed = Property_Id 1 in
+  let second_deed = Property_Id 3 in
+  let first_property = Perhaps.expect "Monopoly trade property 1 is absent" (Board.property_at first_deed) in
+  let second_property = Perhaps.expect "Monopoly trade property 3 is absent" (Board.property_at second_deed) in
+  let base = two_player_game 47 in
+  let titles = Cons (Rules.new_title first_property first) (Cons (Rules.new_title second_property second) Nil) in
+  let titled = { base: Titles := titles } in
+  let carded = Rules.update_player first (Rules.give_escape_card Chance_Deck) titled in
+  let proposal =
+    { Trade_Proposer := first
+      Trade_Recipient := second
+      Trade_Offered :=
+        { Trade_Titles := List.singleton first_deed
+          Trade_Cash := 100
+          Trade_Escape_Cards := List.singleton Chance_Deck
+        }
+      Trade_Requested :=
+        { Trade_Titles := List.singleton second_deed
+          Trade_Cash := 50
+          Trade_Escape_Cards := Nil
+        }
+    } :: Trade_Proposal
+  in
+  let result = Rules.apply (Execute_Trade proposal) carded in
+  let first_title = Perhaps.expect "first traded title disappeared" (Rules.find_title first_deed result) in
+  let second_title = Perhaps.expect "second traded title disappeared" (Rules.find_title second_deed result) in
+  let first_player = Perhaps.expect "first trade player disappeared" (Rules.find_player first result) in
+  let second_player = Perhaps.expect "second trade player disappeared" (Rules.find_player second result) in
+  let titles_moved = assert "a trade swaps title ownership" (first_title.Owner = second and second_title.Owner = first) in
+  let cash_moved = assert "a trade exchanges both cash bundles" (cash_of first result = 1450 and cash_of second result = 1550) in
+  let card_moved = assert "a trade transfers escape-card custody" (List.is_empty first_player.Escape_Cards and second_player.Escape_Cards = List.singleton Chance_Deck) in
+  let completed = assert "a valid trade records its typed outcome" (deconstruct result.Outcome into Trade_Completed _ _ _ -> true | otherwise -> false) in
+  titles_moved and cash_moved and card_moved and completed
+
+trade_constraints_test :: Unit -> Bool := λ_.
+  let first = Player_Id 1 in
+  let second = Player_Id 2 in
+  let street_deed = Property_Id 1 in
+  let street_property = Perhaps.expect "Monopoly trade street is absent" (Board.property_at street_deed) in
+  let developed = Rules.set_development (Houses_Development House_Count.first) (Rules.new_title street_property first) in
+  let base = two_player_game 53 in
+  let developed_game = { base: Titles := List.singleton developed } in
+  let street_offer =
+    { Trade_Proposer := first
+      Trade_Recipient := second
+      Trade_Offered := { Trade_Titles := List.singleton street_deed; Trade_Cash := 0; Trade_Escape_Cards := Nil }
+      Trade_Requested := Trade_Bundle.empty
+    } :: Trade_Proposal
+  in
+  let buildings_block =
+    assert "a colour group with buildings cannot be traded"
+      (deconstruct Rules.validate_trade street_offer developed_game into
+        This (Trade_Buildings_In_Group Brown) -> true
+      | otherwise -> false)
+  in
+  let station_deed = Property_Id 5 in
+  let station_property = Perhaps.expect "Monopoly trade station is absent" (Board.property_at station_deed) in
+  let station = Rules.new_title station_property first in
+  let mortgaged =
+    { Deed := station.Deed
+      Owner := station.Owner
+      Kind := Fixed_Title
+      Mortgaged := true
+    } :: Title
+  in
+  let mortgaged_game = { base: Titles := List.singleton mortgaged } in
+  let mortgage_offer =
+    { Trade_Proposer := first
+      Trade_Recipient := second
+      Trade_Offered := { Trade_Titles := List.singleton station_deed; Trade_Cash := 0; Trade_Escape_Cards := Nil }
+      Trade_Requested := Trade_Bundle.empty
+    } :: Trade_Proposal
+  in
+  let transferred = Rules.apply (Execute_Trade mortgage_offer) mortgaged_game in
+  let transferred_title = Perhaps.expect "mortgaged traded title disappeared" (Rules.find_title station_deed transferred) in
+  let interest_paid = assert "a traded mortgage charges ten percent interest" (cash_of second transferred = 1490) in
+  let mortgage_moved = assert "a mortgaged title changes owner without losing its mortgage" (transferred_title.Owner = second and transferred_title.Mortgaged) in
+  buildings_block and interest_paid and mortgage_moved
+
+run :: Unit -> Bool := λ_.
+  let payments = payment_transfer_test () in
+  let cards = card_transfer_test () in
+  let custody = escape_card_custody_test () in
+  let phases = phase_payload_test () in
+  let bankruptcy = bankruptcy_auction_test () in
+  let auction = auction_financing_test () in
+  let first_house = first_house_test () in
+  let trade = trade_test () in
+  let trade_constraints = trade_constraints_test () in
+  payments and cards and custody and phases and bankruptcy and auction and first_house and trade and trade_constraints

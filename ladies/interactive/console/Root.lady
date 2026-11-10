@@ -55,9 +55,9 @@ labelled :: Text -> Text -> Markup := λlabel value.
 
 (* -------------------------------------------------------------- the environment *)
 
-describe_size :: Perhaps (Int, Int) -> Text := λmeasured.
+describe_size :: Perhaps Console_Size -> Text := λmeasured.
   deconstruct measured into
-    This (columns, rows) -> "`columns` x `rows`"
+    This size -> "`size.Columns` x `size.Rows`"
   | Nope -> "not a terminal"
 
 report_environment :: Console Unit :=

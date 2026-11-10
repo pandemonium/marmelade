@@ -1,0 +1,229 @@
+(* Pure NPC policy.  It observes the same public game state as the terminal front end
+   and produces ordinary Commands; Rules.apply remains the sole authority that can
+   change the game. *)
+use Stdlib.
+
+use Domain.
+use Domain.Board.
+use Domain.Board.Rules.
+
+
+reserve_cash :: Npc_Strategy -> Int := λstrategy.
+  deconstruct strategy into
+    Cautious_Npc -> 500
+  | Balanced_Npc -> 300
+  | Bold_Npc -> 150
+
+property_value :: Npc_Strategy -> Property -> Int := λstrategy property.
+  let price = Property.price property in
+  deconstruct strategy into
+    Cautious_Npc -> price
+  | Balanced_Npc -> price + price / 4
+  | Bold_Npc -> price + price / 2
+
+trade_title_value :: Npc_Strategy -> Property_Id -> Game -> Int := λstrategy deed game.
+  deconstruct Board.property_at deed into
+    Nope -> 0
+  | This property ->
+      let value = property_value strategy property in
+      deconstruct Rules.find_title deed game into
+        This title -> if title.Mortgaged then value - Property.mortgage_value property else value
+      | Nope -> value
+
+trade_bundle_value :: Npc_Strategy -> Trade_Bundle -> Game -> Int := λstrategy bundle game.
+  let title_value =
+    List.fold_left
+      (λtotal deed. total + trade_title_value strategy deed game)
+      0 bundle.Trade_Titles
+  in
+  title_value + bundle.Trade_Cash + 50 * List.length bundle.Trade_Escape_Cards
+
+trade_margin_percent :: Npc_Strategy -> Int := λstrategy.
+  deconstruct strategy into
+    Cautious_Npc -> 120
+  | Balanced_Npc -> 105
+  | Bold_Npc -> 95
+
+respond_to_trade :: Npc_Strategy -> Trade_Proposal -> Game -> Trade_Decision := λstrategy raw game.
+  let proposal = Rules.normalize_trade raw in
+  deconstruct Rules.validate_trade proposal game into
+    This _ -> Reject_Trade
+  | Nope ->
+      let incoming = trade_bundle_value strategy proposal.Trade_Offered game in
+      let outgoing = trade_bundle_value strategy proposal.Trade_Requested game in
+      let required = outgoing * trade_margin_percent strategy / 100 in
+      if incoming >= required then Accept_Trade else
+        let shortfall = required - incoming in
+        let requested_asset = not (List.is_empty proposal.Trade_Requested.Trade_Titles) or not (List.is_empty proposal.Trade_Requested.Trade_Escape_Cards) in
+        if not requested_asset then Reject_Trade else
+          deconstruct Rules.find_player proposal.Trade_Proposer game into
+            Nope -> Reject_Trade
+          | This proposer ->
+              let available = proposer.Cash - proposal.Trade_Offered.Trade_Cash in
+              if shortfall <= 0 then Accept_Trade
+              else if shortfall > available then Reject_Trade
+              else
+                let revised_offer =
+                  { proposal.Trade_Offered:
+                      Trade_Cash := proposal.Trade_Offered.Trade_Cash + shortfall
+                  }
+                in Counter_Trade (Rules.normalize_trade { proposal: Trade_Offered := revised_offer })
+
+offered_command :: Property_Id -> Npc_Strategy -> Game -> Command := λdeed strategy game.
+  let buyer = Rules.current_player game in
+  deconstruct Board.property_at deed into
+    Nope -> Decline_Property
+  | This property ->
+      let price = Property.price property in
+      if buyer.Cash - price >= reserve_cash strategy then Buy_Property else Decline_Property
+
+auction_command :: Npc_Strategy -> Auction -> Game -> Command := λstrategy auction game.
+  deconstruct Rules.auction_actor game into
+    Nope -> Pass_Auction
+  | This bidder ->
+      deconstruct Rules.find_player bidder game into
+        Nope -> Pass_Auction
+      | This player ->
+          deconstruct Board.property_at auction.Property into
+            Nope -> Pass_Auction
+          | This property ->
+              let available = max 0 (player.Cash - reserve_cash strategy) in
+              let ceiling = min available (property_value strategy property) in
+              let next_bid = max (auction.Top_Bid + 10) (Property.price property / 2) in
+              if next_bid <= ceiling then Bid next_bid
+              else if next_bid > property_value strategy property then Pass_Auction
+              else
+                let bidder_game = { game: Current := bidder } in
+                deconstruct sell_command_in bidder_game bidder_game.Titles into
+                  This command -> command
+                | Nope -> perhaps Pass_Auction id (mortgage_command_in bidder_game bidder_game.Titles)
+
+can_build :: Npc_Strategy -> Game -> Title -> Bool := λstrategy game title.
+  deconstruct Board.property_at title.Deed into
+    This (Street_Property street) ->
+      let player = Rules.current_player game in
+      let stock_available =
+        deconstruct Development.advance (Rules.title_development title) into
+          Nope -> false
+        | This Advance_With_Hotel -> game.Bank.Hotels > 0
+        | This (Advance_With_House _) -> game.Bank.Houses > 0
+      in
+      title.Owner = game.Current and not title.Mortgaged and Rules.owns_monopoly game.Current street.Group game and Rules.none_mortgaged (Board.property_ids_in street.Group) game and Rules.title_development title = Rules.minimum (Rules.group_developments street.Group game) and player.Cash - street.House_Price >= reserve_cash strategy and stock_available
+  | otherwise -> false
+
+can_redeem :: Npc_Strategy -> Game -> Title -> Bool := λstrategy game title.
+  deconstruct Board.property_at title.Deed into
+    This property ->
+      let principal = Property.mortgage_value property in
+      let cost = principal + principal / 10 in
+      title.Owner = game.Current and title.Mortgaged and (Rules.current_player game).Cash - cost >= reserve_cash strategy
+  | Nope -> false
+
+redeem_command_in :: Npc_Strategy -> Game -> List Title -> Perhaps Command := λstrategy game titles.
+  deconstruct titles into
+    Nil -> Nope
+  | Cons title rest ->
+      if can_redeem strategy game title
+        then This (Redeem title.Deed)
+        else redeem_command_in strategy game rest
+
+build_command_in :: Npc_Strategy -> Game -> List Title -> Perhaps Command := λstrategy game titles.
+  deconstruct titles into
+    Nil -> Nope
+  | Cons title rest ->
+      if can_build strategy game title
+        then This (Build_House title.Deed)
+        else build_command_in strategy game rest
+
+investment_command :: Npc_Strategy -> Game -> Perhaps Command := λstrategy game.
+  deconstruct redeem_command_in strategy game game.Titles into
+    This command -> This command
+  | Nope -> build_command_in strategy game game.Titles
+
+can_sell_building :: Game -> Title -> Bool := λgame title.
+  deconstruct Board.property_at title.Deed into
+    This (Street_Property street) ->
+      let exchange_available =
+        deconstruct Rules.title_development title into
+          Hotel_Development -> game.Bank.Houses >= 4
+        | otherwise -> true
+      in
+      title.Owner = game.Current and Development.has_buildings (Rules.title_development title) and Rules.title_development title = Rules.maximum (Rules.group_developments street.Group game) and exchange_available
+  | otherwise -> false
+
+sell_command_in :: Game -> List Title -> Perhaps Command := λgame titles.
+  deconstruct titles into
+    Nil -> Nope
+  | Cons title rest ->
+      if can_sell_building game title
+        then This (Sell_House title.Deed)
+        else sell_command_in game rest
+
+can_mortgage :: Game -> Title -> Bool := λgame title.
+  if not (title.Owner = game.Current) or title.Mortgaged then false else
+    deconstruct Board.property_at title.Deed into
+      This (Street_Property street) -> not (Rules.group_has_buildings street.Group game)
+    | This _ -> true
+    | Nope -> false
+
+mortgage_command_in :: Game -> List Title -> Perhaps Command := λgame titles.
+  deconstruct titles into
+    Nil -> Nope
+  | Cons title rest ->
+      if can_mortgage game title
+        then This (Mortgage title.Deed)
+        else mortgage_command_in game rest
+
+debt_command :: Debt -> Game -> Command := λdebt game.
+  let player = Rules.current_player game in
+  if player.Cash >= debt.Amount then Pay_Debt else
+    deconstruct sell_command_in game game.Titles into
+      This command -> command
+    | Nope ->
+        deconstruct mortgage_command_in game game.Titles into
+          This command -> command
+        | Nope -> Declare_Bankruptcy
+
+before_roll_command :: Npc_Strategy -> Game -> Command := λstrategy game.
+  let player = Rules.current_player game in
+  deconstruct player.Jail into
+    Free -> Roll_Dice
+  | In_Jail attempts ->
+      if not (List.is_empty player.Escape_Cards) then Use_Escape_Card
+      else if attempts > 0 and player.Cash - Rules.standard_rules.Jail_Fine >= reserve_cash strategy
+        then Pay_Jail_Fine
+        else Roll_Dice
+
+decide :: Npc_Strategy -> Game -> Command := λstrategy game.
+  deconstruct game.Phase into
+    Before_Roll -> before_roll_command strategy game
+  | Offering deed -> offered_command deed strategy game
+  | Auctioning auction -> auction_command strategy auction game
+  | After_Roll ->
+      deconstruct investment_command strategy game into
+        This command -> command
+      | Nope -> End_Turn
+  | Paying debt -> debt_command debt game
+  | Finished _ -> End_Turn
+
+acting_player :: Game -> Perhaps Player := λgame.
+  deconstruct Rules.auction_actor game into
+    This bidder -> Rules.find_player bidder game
+  | Nope -> Rules.find_player game.Current game
+
+automation_command :: Game -> Perhaps Command := λgame.
+  deconstruct game.Pending_Cards into
+    Cons _ _ ->
+      deconstruct (Rules.current_player game).Control into
+        Human_Control -> Nope
+      | Npc_Control _ -> This Dismiss_Card
+  | Nil ->
+      deconstruct game.Phase into
+        Finished _ -> Nope
+      | otherwise ->
+          deconstruct acting_player game into
+            Nope -> Nope
+          | This player ->
+              deconstruct player.Control into
+                Human_Control -> Nope
+              | Npc_Control strategy -> This (decide strategy game)

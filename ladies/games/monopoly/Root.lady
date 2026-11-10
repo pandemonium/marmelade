@@ -1,0 +1,1607 @@
+(* Text-mode Swedish Monopoly.
+
+   The UI is intentionally thin: key menus and rendering live here, while Rules.apply is
+   the pure state transition.  This makes a saved command stream reproducible from the
+   seed and makes the rule engine usable by another front end without terminal effects. *)
+use Stdlib.
+use Stdlib.Console.
+
+module Domain.
+module Presentation.
+module Npc.
+module Persistence.
+use Domain.
+use Domain.Board.
+use Domain.Board.Rules.
+use Domain.Board.Rule_Tests.
+use Presentation.
+use Npc.
+use Persistence.
+
+
+(* Choices use one unbuffered key.  Values whose length matters—names and auction
+   amounts—are deliberately buffered and confirmed with Enter. *)
+Ui_Input ::= Dispatch Command | Open_Management | Open_Trade | Open_Save
+
+Ui_Theme ::= Light_Ui_Theme | Dark_Ui_Theme
+
+skip_amount_spaces :: Text -> Int -> Int := λsource position.
+  if position >= Text.length source then position else
+    let byte = Text.get source position in
+    if byte = 32 or byte = 9 then skip_amount_spaces source (position + 1) else position
+
+parse_amount :: Text -> Perhaps Int := λsource.
+  let start = skip_amount_spaces source 0 in
+  let digits = λposition value seen.
+    if position >= Text.length source then if seen then This value else Nope else
+      let byte = Text.get source position in
+      if byte >= 48 and byte <= 57 then digits (position + 1) (value * 10 + byte - 48) true
+      else
+        let finish = skip_amount_spaces source position in
+        if seen and finish = Text.length source then This value else Nope
+  in digits start 0 false
+
+
+(* --------------------------------------------------------------- rendering *)
+
+money :: Int -> Text := λamount. "`amount` kr"
+
+ui_ink :: Colour := Palette 234
+
+theme_from_colour :: Colour -> Perhaps Ui_Theme := λcolour.
+  deconstruct colour into
+    Rgb red green blue ->
+      if red * 299 + green * 587 + blue * 114 >= 128000
+        then This Light_Ui_Theme
+        else This Dark_Ui_Theme
+  | White -> This Light_Ui_Theme
+  | Bright White -> This Light_Ui_Theme
+  | Black -> This Dark_Ui_Theme
+  | Bright Black -> This Dark_Ui_Theme
+  | otherwise -> Nope
+
+inverse_theme_from_colour :: Colour -> Perhaps Ui_Theme := λcolour.
+  let+ foreground_theme = theme_from_colour colour in
+  deconstruct foreground_theme into
+    Light_Ui_Theme -> Dark_Ui_Theme
+  | Dark_Ui_Theme -> Light_Ui_Theme
+
+choose_ui_theme :: Perhaps Colour -> Perhaps Colour -> Ui_Theme := λbackground foreground.
+  perhaps
+    (perhaps Dark_Ui_Theme
+      (λcolour. perhaps Dark_Ui_Theme id (inverse_theme_from_colour colour))
+      foreground)
+    (λcolour. perhaps Dark_Ui_Theme id (theme_from_colour colour))
+    background
+
+read_ui_theme :: Console Ui_Theme :=
+  let* background = Console.default_background_colour in
+  let+ foreground = Console.default_text_colour in
+  choose_ui_theme background foreground
+
+theme_cyan :: Ui_Theme -> Colour := λtheme.
+  deconstruct theme into
+    Light_Ui_Theme -> Palette 30
+  | Dark_Ui_Theme -> Palette 81
+
+theme_yellow :: Ui_Theme -> Colour := λtheme.
+  deconstruct theme into
+    Light_Ui_Theme -> Palette 94
+  | Dark_Ui_Theme -> Palette 221
+
+theme_magenta :: Ui_Theme -> Colour := λtheme.
+  deconstruct theme into
+    Light_Ui_Theme -> Palette 126
+  | Dark_Ui_Theme -> Palette 213
+
+theme_green :: Ui_Theme -> Colour := λtheme.
+  deconstruct theme into
+    Light_Ui_Theme -> Palette 28
+  | Dark_Ui_Theme -> Palette 114
+
+jail_text :: Jail_State -> Text := λstate.
+  deconstruct state into Free -> "" | In_Jail attempts -> " [fängelse `attempts`/3]"
+
+development_text :: Development -> Text := λdevelopment.
+  deconstruct development into
+    Undeveloped -> ""
+  | Houses_Development count -> " [`House_Count.number count` hus]"
+  | Hotel_Development -> " [hotell]"
+
+title_text_with_group :: Bool -> Title -> Game -> Text := λshow_group title game.
+  perhaps
+    "ruta `Property_Id.number title.Deed`"
+    (λproperty.
+      let mortgaged = if title.Mortgaged then " [BELÅNAD]" else "" in
+      let group =
+        if not show_group then "" else
+          deconstruct property into
+            Street_Property street -> " [`colour_group_label street.Group`]"
+          | otherwise -> ""
+      in "`Property_Id.number title.Deed`: `Property.name property``group``development_text (Rules.title_development title)``mortgaged`")
+    (Board.property_at title.Deed)
+
+title_text :: Title -> Game -> Text := title_text_with_group true
+
+phase_text :: Game -> Text := λgame.
+  deconstruct game.Phase into
+    Before_Roll -> "Före slaget"
+  | Offering deed ->
+      perhaps "Köp?"
+        (λproperty. "Köp `Property.name property` för `Property.price property` kr?")
+        (Board.property_at deed)
+  | Auctioning auction ->
+      let who = perhaps (Player_Name "ingen") (λid. Rules.player_name id game) (Rules.auction_actor game) in
+      "Auktion: `who` bjuder nu (högsta bud `auction.Top_Bid` kr)"
+  | After_Roll -> "Efter slaget"
+  | Paying _ -> "Skuld måste lösas"
+  | Finished champion -> "`Rules.player_name champion game` har vunnit"
+
+render_last_roll :: Game -> Console Unit := λgame.
+  deconstruct game.Last_Roll into
+    Nope -> Console.write_plain ""
+  | This dice ->
+      let* _ = Console.write_plain_line "Tärningar: `Dice.total dice`" in
+      traverse_ Console.write_plain_line (large_dice_lines dice)
+
+commands_text :: Game -> Text := λgame.
+  deconstruct game.Phase into
+    Before_Roll -> "[r] slå  [f] böter  [c] frikort  [m] förvalta"
+  | Offering _ -> "[k] köp  [a] auktion  [m] förvalta"
+  | Auctioning _ -> "[b] ange bud  [p] passa  [m] förvalta"
+  | After_Roll -> "[e] avsluta tur  [m] förvalta"
+  | Paying _ -> "[p] betala  [m] förvalta  [k] konkurs"
+  | Finished _ -> "[q] avsluta"
+
+global_commands_text :: Game -> Text := λgame.
+  deconstruct game.Phase into
+    Auctioning _ -> "Alltid: [w] spara  [v] spelplan  [s] status  [h] hjälp  [q] avsluta"
+  | Finished _ -> "Alltid: [w] spara  [v] spelplan  [s] status  [h] hjälp  [q] avsluta"
+  | otherwise -> "Alltid: [t] handla  [w] spara  [v] spelplan  [s] status  [h] hjälp  [q] avsluta"
+
+render_players :: Game -> Console Unit := λgame.
+  traverse_
+    (λplayer.
+      let marker = if player.Id = game.Current then ">" else " " in
+      let controller =
+        deconstruct player.Control into
+          Human_Control -> ""
+        | Npc_Control strategy -> " [NPC: `strategy`]"
+      in
+      let state = if player.Bankrupt then "KONKURS" else "`money player.Cash`, `position_name player.Position``jail_text player.Jail`" in
+      Console.write_plain_line "`marker` `player.Name``controller`: `state`")
+    game.Players
+
+render_turn :: Ui_Theme -> Game -> Console Unit := λtheme game.
+  let player = Rules.current_player game in
+  let* _ = Console.clear in
+  let* screen = Console.size in
+  let* _ = Console.home in
+  let* _ = Console.write_plain_line "MONOPOL — svensk utgåva" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = render_players game in
+  let* _ = Console.new_line in
+  let* _ = render_local_board player.Position game in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "`game.Outcome`" in
+  let* _ = render_last_roll game in
+  let* _ = Console.write_plain_line "Fas: `phase_text game`" in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "`commands_text game`" in
+  let* _ = Console.write_plain_line (global_commands_text game) in
+  let column = perhaps 80 (λsize. max 1 (size.Columns - log_inner_width - 1)) screen in
+  render_log_at theme 1 column game
+
+cell_width :: Int := 21
+band_width :: Int := 2
+
+Board_Edge ::=
+    Bottom_Edge
+  | Left_Edge
+  | Top_Edge
+  | Right_Edge
+  | Corner_Edge
+
+Board_Group_Orientation ::= Horizontal_Board_Group | Vertical_Board_Group
+
+Local_Board_View ::=
+  { View_Orientation :: Board_Group_Orientation
+    View_Positions   :: List Int
+  }
+
+Cell_Row ::= Top_Row | Upper_Row | Middle_Row | Lower_Row | Bottom_Row
+
+Street_Row ::=
+    Street_Band
+  | Street_Name
+  | Street_Status
+  | Street_Development
+  | Street_Occupants
+  | Street_Blank
+
+cell_rows :: List Cell_Row :=
+  from [Top_Row; Upper_Row; Middle_Row; Lower_Row; Bottom_Row]
+
+repeat_text :: Text -> Int -> Text := λpiece count.
+  if count <= 0 then "" else "`piece``repeat_text piece (count - 1)`"
+
+take_characters :: Int -> List Char -> Text := λcount characters.
+  if count <= 0 then "" else
+    deconstruct characters into
+      Nil -> ""
+    | Cons character rest -> "`character``take_characters (count - 1) rest`"
+
+drop_characters :: Int -> List Char -> List Char := λcount characters.
+  if count <= 0 then characters else
+    deconstruct characters into
+      Nil -> Nil
+    | Cons _ rest -> drop_characters (count - 1) rest
+
+text_chunks :: Int -> Text -> List Text := λwidth text.
+  let split = λcharacters.
+    deconstruct characters into
+      Nil -> Nil
+    | otherwise ->
+        Cons
+          (take_characters width characters)
+          (split (drop_characters width characters))
+  in split (Text.to_list text)
+
+drop_spaces :: List Char -> List Char := λcharacters.
+  deconstruct characters into
+    Cons ' ' rest -> drop_spaces rest
+  | otherwise -> characters
+
+last_space_before :: Int -> List Char -> Perhaps Int := λlimit characters.
+  let search = λposition latest remaining.
+    if position >= limit then latest else
+      deconstruct remaining into
+        Nil -> latest
+      | Cons character rest ->
+          search (position + 1) (if character = ' ' then This position else latest) rest
+  in search 0 Nope characters
+
+take_wrapped_line :: Int -> List Char -> (Text, List Char) := λwidth characters.
+  let trimmed = drop_spaces characters in
+  if List.length trimmed <= width then take_characters width trimmed, Nil else
+    let cut = perhaps width id (last_space_before width trimmed) in
+    let consumed = if cut = width then width else cut + 1 in
+    take_characters cut trimmed, drop_spaces (drop_characters consumed trimmed)
+
+log_text_chunks :: Int -> Text -> List Text := λwidth text.
+  let continue = λcharacters.
+    deconstruct characters into
+      Nil -> Nil
+    | otherwise ->
+        let (line, rest) = take_wrapped_line (width - 4) characters in
+        Cons "    `line`" (continue rest)
+  in
+  deconstruct Text.to_list text into
+    Nil -> Nil
+  | characters ->
+      let (line, rest) = take_wrapped_line width characters in
+      Cons line (continue rest)
+
+fit_width :: Int -> Text -> Text := λwidth text.
+  let characters = Text.to_list text in
+  let length = List.length characters in
+  if length > width then
+    "`take_characters (width - 1) characters`~"
+  else "`text``repeat_text " " (width - length)`"
+
+centre_width :: Int -> Text -> Text := λwidth text.
+  let characters = Text.to_list text in
+  let length = List.length characters in
+  if length >= width then fit_width width text
+  else
+    let left = (width - length) / 2 in
+    "`repeat_text " " left``text``repeat_text " " (width - length - left)`"
+
+log_inner_width :: Int := 40
+log_limit :: Int := 8
+active_log_limit :: Int := 5
+
+Turn_Log_Group ::=
+  { Log_Group_Turn_Player :: Player_Id
+    Log_Group_Entries     :: List Game_Log_Entry
+  }
+
+take_log :: Int -> List Game_Log_Entry -> List Game_Log_Entry := λremaining entries.
+  if remaining <= 0 then Nil else
+    deconstruct entries into
+      Nil -> Nil
+    | Cons entry rest -> Cons entry (take_log (remaining - 1) rest)
+
+take_turn_run :: Player_Id -> List Game_Log_Entry -> List Game_Log_Entry := λplayer entries.
+  deconstruct entries into
+    Cons entry rest ->
+      if entry.Log_Turn_Player = player
+        then Cons entry (take_turn_run player rest)
+        else Nil
+  | Nil -> Nil
+
+drop_turn_run :: Player_Id -> List Game_Log_Entry -> List Game_Log_Entry := λplayer entries.
+  deconstruct entries into
+    Cons entry rest ->
+      if entry.Log_Turn_Player = player then drop_turn_run player rest else entries
+  | Nil -> Nil
+
+group_log_entries :: List Game_Log_Entry -> List Turn_Log_Group := λentries.
+  deconstruct entries into
+    Nil -> Nil
+  | Cons entry rest ->
+      let same_turn = take_turn_run entry.Log_Turn_Player rest in
+      let following = drop_turn_run entry.Log_Turn_Player rest in
+      Cons
+        { Log_Group_Turn_Player := entry.Log_Turn_Player
+          Log_Group_Entries := Cons entry same_turn
+        }
+        (group_log_entries following)
+
+player_log_colour :: Ui_Theme -> Player_Id -> Colour := λtheme player.
+  deconstruct Player_Id.number player into
+    1 -> theme_cyan theme
+  | 2 -> theme_yellow theme
+  | 3 -> theme_magenta theme
+  | otherwise -> theme_green theme
+
+log_border :: Text := repeat_text "─" log_inner_width
+
+(* Ordinary panel text follows the terminal profile.  Only semantic accents choose a
+   colour, so a light profile stays light and a dark profile stays dark. *)
+panel_style :: Style := Style.plain
+
+panel_accent_style :: Colour -> Style := λcolour.
+  mappend panel_style (mappend Style.bold (Style.fg colour))
+
+log_text_markup :: Text -> Markup := λline.
+  let text = fit_width log_inner_width line in
+  Markup.paint panel_style "│`text`│"
+
+log_entry_markups :: Perhaps Player_Name -> Game_Log_Entry -> List Markup := λactor entry.
+  let* line = log_entry_lines actor entry in
+  let+ chunk = log_text_chunks log_inner_width line in
+  log_text_markup chunk
+
+log_group_header :: Ui_Theme -> Turn_Log_Group -> Game -> Markup := λtheme group game.
+  let prefix = "── TUR · `Rules.player_name group.Log_Group_Turn_Player game` " in
+  let width = List.length (Text.to_list prefix) in
+  let line = "`prefix``repeat_text "─" (log_inner_width - width)`" in
+  Markup.paint
+    (panel_accent_style (player_log_colour theme group.Log_Group_Turn_Player))
+    "│`fit_width log_inner_width line`│"
+
+entry_actor :: Player_Id -> Game_Log_Entry -> Game -> Perhaps Player_Name := λturn_player entry game.
+  let actor = Rules.player_name entry.Log_Actor game in
+  deconstruct entry.Log_Command into
+    Bid _ -> This actor
+  | Pass_Auction -> This actor
+  | otherwise ->
+      if entry.Log_Actor = turn_player then Nope else This actor
+
+log_group_markups :: Ui_Theme -> Turn_Log_Group -> Game -> List Markup := λtheme group game.
+  Cons
+    (log_group_header theme group game)
+    (List.bind
+      (λentry.
+        log_entry_markups
+          (entry_actor group.Log_Group_Turn_Player entry game)
+          entry)
+      (List.reverse group.Log_Group_Entries))
+
+active_panel :: Ui_Theme -> Game -> List Markup := λtheme game.
+  let player = game.Current in
+  let title = "PÅGÅR · `Rules.player_name player game`" in
+  let entries =
+    List.reverse (take_log active_log_limit (take_turn_run player game.Log))
+  in
+  let header =
+    from
+      [ Markup.paint panel_style "╭`log_border`╮"
+        Markup.paint
+          (panel_accent_style (player_log_colour theme player))
+          "│`centre_width log_inner_width title`│"
+        Markup.paint panel_style "├`log_border`┤"
+      ]
+  in
+  let body =
+    if List.is_empty entries
+      then
+        let* chunk = log_text_chunks log_inner_width "`phase_text game` · `game.Outcome`" in
+        List.singleton (log_text_markup chunk)
+      else
+        List.bind
+          (λentry. log_entry_markups (entry_actor player entry game) entry)
+          entries
+  in
+  List.append header
+    (List.append body
+      (List.singleton (Markup.paint panel_style "╰`log_border`╯")))
+
+log_panel :: Ui_Theme -> Game -> List Markup := λtheme game.
+  let header =
+    from
+      [ Markup.paint panel_style "╭`log_border`╮"
+        Markup.paint
+          (panel_accent_style (theme_yellow theme))
+          "│`centre_width log_inner_width "HÄNDELSER · NYAST ÖVERST"`│"
+        Markup.paint panel_style "├`log_border`┤"
+      ]
+  in
+  (* The model stores newest first.  Keep completed turns newest-first so the event
+     relevant to the present board is closest to the heading; log_group_markups
+     reverses the entries inside each turn so roll, resolution and purchase still
+     read in their natural order. *)
+  let completed = drop_turn_run game.Current game.Log in
+  let entries = take_log log_limit completed in
+  let body =
+    if List.is_empty entries
+      then
+        let empty_message =
+          deconstruct game.Outcome into
+            Game_Resumed -> "Händelsehistoriken sparades inte"
+          | otherwise -> "Spelet har just börjat"
+        in List.singleton (log_text_markup (centre_width log_inner_width empty_message))
+      else List.bind (λgroup. log_group_markups theme group game) (group_log_entries entries)
+  in
+  List.append header
+    (List.append body
+      (List.singleton (Markup.paint panel_style "╰`log_border`╯")))
+
+minimap_cell :: Int -> Game -> Text := λposition game.
+  let occupants =
+    List.filter (λplayer. not player.Bankrupt and player.Position = position) game.Players
+  in
+  deconstruct occupants into
+    Cons player Nil -> "`Player_Id.number player.Id`"
+  | Cons _ (Cons _ _) -> "●"
+  | Nil ->
+      deconstruct position into
+        0 -> "◇" | 10 -> "◇" | 20 -> "◇" | 30 -> "◇"
+      | otherwise -> "·"
+
+minimap_horizontal :: List Int -> Game -> Text := λpositions game.
+  List.text "─" (List.map (λposition. minimap_cell position game) positions)
+
+minimap_middle :: Int -> Game -> Text := λrow game.
+  "`minimap_cell (20 - row) game``repeat_text " " 19``minimap_cell (30 + row) game`"
+
+minimap_player_text :: Player -> Game -> Text := λplayer game.
+  let current = if player.Id = game.Current then "▶" else " " in
+  let location =
+    if player.Bankrupt then "KONKURS"
+    else "`player.Position` `position_name player.Position`"
+  in "`current``Player_Id.number player.Id` `player.Name` · `location`"
+
+minimap_title_style :: Ui_Theme -> Style := λtheme.
+  panel_accent_style (theme_cyan theme)
+
+minimap_line_markup :: Text -> Markup := λline.
+  Markup.paint panel_style "│`fit_width log_inner_width line`│"
+
+minimap_panel :: Ui_Theme -> Game -> List Markup := λtheme game.
+  let map_rows =
+    from
+      [ minimap_horizontal (from [20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 30]) game
+        minimap_middle 1 game
+        minimap_middle 2 game
+        minimap_middle 3 game
+        minimap_middle 4 game
+        minimap_middle 5 game
+        minimap_middle 6 game
+        minimap_middle 7 game
+        minimap_middle 8 game
+        minimap_middle 9 game
+        minimap_horizontal (from [10; 9; 8; 7; 6; 5; 4; 3; 2; 1; 0]) game
+      ]
+  in
+  let header =
+    from
+      [ Markup.paint panel_style "╭`log_border`╮"
+        Markup.paint (minimap_title_style theme) "│`centre_width log_inner_width "MINIKARTA"`│"
+        Markup.paint panel_style "├`log_border`┤"
+      ]
+  in
+  let board = List.map (λline. minimap_line_markup (centre_width log_inner_width line)) map_rows in
+  let divider = List.singleton (Markup.paint panel_style "├`log_border`┤") in
+  let players = List.map (λplayer. minimap_line_markup (minimap_player_text player game)) game.Players in
+  List.append header
+    (List.append board
+      (List.append divider
+        (List.append players
+          (List.singleton (Markup.paint panel_style "╰`log_border`╯")))))
+
+render_markup_at :: Int -> Int -> List Markup -> Console Unit := λrow column lines.
+  deconstruct lines into
+    Nil -> pure ()
+  | Cons line rest ->
+      let* _ = Console.at row column line in
+      render_markup_at (row + 1) column rest
+
+render_log_at :: Ui_Theme -> Int -> Int -> Game -> Console Unit := λtheme row column game.
+  let active_lines = active_panel theme game in
+  let log_lines = log_panel theme game in
+  let* _ = render_markup_at row column active_lines in
+  let log_row = row + List.length active_lines + 1 in
+  let* _ = render_markup_at log_row column log_lines in
+  render_markup_at (log_row + List.length log_lines + 1) column (minimap_panel theme game)
+
+(* ------------------------------------------------------------- drawn cards *)
+
+card_inner_width :: Int := 68
+card_border :: Text := repeat_text "═" card_inner_width
+
+card_title :: Card_Source -> Text := λsource.
+  deconstruct source into
+    Chance_Deck -> "?  CHANS  ?"
+  | Community_Deck -> "◇  ALLMÄNNING  ◇"
+
+card_colour :: Ui_Theme -> Card_Source -> Colour := λtheme source.
+  deconstruct theme, source into
+    Light_Ui_Theme, Chance_Deck -> Palette 130
+  | Light_Ui_Theme, Community_Deck -> Palette 25
+  | Dark_Ui_Theme, Chance_Deck -> Palette 215
+  | Dark_Ui_Theme, Community_Deck -> Palette 75
+
+card_box_line :: Text -> Text := λbody.
+  "║`centre_width card_inner_width body`║"
+
+card_body_style :: Style :=
+  mappend panel_style Style.bold
+
+card_body_markup :: Colour -> Text -> Markup := λcolour body.
+  let border_style = panel_accent_style colour in
+  let content = "  `fit_width (card_inner_width - 4) body`  " in
+  mappend
+    (Markup.paint border_style "║")
+    (mappend
+      (Markup.paint card_body_style content)
+      (Markup.paint border_style "║"))
+
+card_panel :: Ui_Theme -> Card_Reveal -> List Markup := λtheme reveal.
+  let colour = card_colour theme reveal.Reveal_Source in
+  let style = panel_accent_style colour in
+  let purpose =
+    List.map
+      (card_body_markup colour)
+      (text_chunks (card_inner_width - 4) (card_text reveal.Reveal_Card))
+  in
+  List.append
+    (from
+      [ Markup.paint style "╔`card_border`╗"
+        Markup.paint style (card_box_line (card_title reveal.Reveal_Source))
+        Markup.paint style "╠`card_border`╣"
+        Markup.paint style (card_box_line "")
+      ])
+    (List.append purpose
+      (from
+        [ Markup.paint style (card_box_line "")
+          Markup.paint style "╚`card_border`╝"
+        ]))
+
+render_card :: Ui_Theme -> Card_Reveal -> Console Unit := λtheme reveal.
+  let* _ = Console.clear in
+  let* _ = Console.new_line in
+  let* _ = Console.lines (card_panel theme reveal) in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "Tryck valfri tangent för att lägga kortet åt sidan." in
+  let* _ = Console.read_key in
+  pure ()
+
+horizontal_segment :: Text := repeat_text "─" cell_width
+
+horizontal_border :: Text -> Text -> Text -> Int -> Text := λleft join right count.
+  if count <= 0 then "" else
+    let joined_segment = "`join``horizontal_segment`" in
+    "`left``horizontal_segment``repeat_text joined_segment (count - 1)``right`"
+
+single_top :: Int -> Text := λindent.
+  "`repeat_text " " indent`╭`horizontal_segment`╮"
+
+single_middle :: Int -> Text := λindent.
+  "`repeat_text " " indent`├`horizontal_segment`┤"
+
+single_bottom :: Int -> Text := λindent.
+  "`repeat_text " " indent`╰`horizontal_segment`╯"
+
+edge_at :: Int -> Board_Edge := λposition.
+  deconstruct position into
+    0 -> Corner_Edge
+  | 10 -> Corner_Edge
+  | 20 -> Corner_Edge
+  | 30 -> Corner_Edge
+  | otherwise ->
+      if position < 10 then Bottom_Edge
+      else if position < 20 then Left_Edge
+      else if position < 30 then Top_Edge
+      else Right_Edge
+
+street_colour :: Colour_Group -> Colour := λgroup.
+  deconstruct group into
+    Brown -> Palette 94
+  | Light_Blue -> Palette 117
+  | Pink -> Palette 168
+  | Orange -> Palette 208
+  | Red_Group -> Palette 196
+  | Yellow_Group -> Palette 226
+  | Green_Group -> Palette 35
+  | Dark_Blue -> Palette 25
+
+colour_group_label :: Colour_Group -> Text := λgroup.
+  deconstruct group into
+    Brown -> "BRUN"
+  | Light_Blue -> "LJUSBLÅ"
+  | Pink -> "ROSA"
+  | Orange -> "ORANGE"
+  | Red_Group -> "RÖD"
+  | Yellow_Group -> "GUL"
+  | Green_Group -> "GRÖN"
+  | Dark_Blue -> "MÖRKBLÅ"
+
+board_face_style :: Style :=
+  mappend (Style.fg ui_ink) (Style.bg (Palette 194))
+
+band_markup :: Colour_Group -> Int -> Markup := λgroup width.
+  let colour = street_colour group in
+  Markup.paint (mappend (Style.fg colour) (Style.bg colour)) (repeat_text "█" width)
+
+position_number :: Int -> Text := λposition.
+  if position < 10 then "0`position`" else "`position`"
+
+occupants_at :: Int -> Game -> Text := λposition game.
+  let here = List.filter (λplayer. not player.Bankrupt and player.Position = position) game.Players in
+  if List.is_empty here then ""
+  else "● `List.text ", " (List.map (λplayer. player.Name) here)`"
+
+property_status :: Property -> Game -> Text := λproperty game.
+  perhaps "PRIS `Property.price property` kr"
+    (λtitle.
+      if title.Mortgaged then "BELÅNAD · `Rules.player_name title.Owner game`"
+      else "ÄGARE `Rules.player_name title.Owner game`")
+    (Rules.find_title (Property.id property) game)
+
+property_development :: Property -> Game -> Text := λproperty game.
+  deconstruct property into
+    Street_Property street ->
+      perhaps ""
+        (λtitle.
+          if title.Mortgaged then "" else
+            deconstruct Rules.title_development title into
+              Undeveloped -> ""
+            | Houses_Development count ->
+                let number = House_Count.number count in
+                "`repeat_text "▲" number` `number` HUS"
+            | Hotel_Development -> "▰ HOTELL")
+        (Rules.find_title street.Street_Id game)
+  | otherwise -> ""
+
+space_symbol :: Space -> Text := λspace.
+  deconstruct space into
+    Go -> "→  GÅ  →"
+  | Property_Space property ->
+      deconstruct property into
+        Street_Property _ -> ""
+      | Station_Property _ -> "♜  JÄRNVÄG"
+      | Utility_Property utility ->
+          deconstruct utility.Kind into
+            Electricity -> "↯  ELVERK"
+          | Water -> "≈  VATTENVERK"
+  | Community_Chest -> "▣  ALLMÄNNING"
+  | Chance -> "?  CHANS  ?"
+  | Income_Tax -> "◆  INKOMSTSKATT"
+  | Luxury_Tax -> "◇  LYXSKATT"
+  | Jail_Visit -> "▦  FÄNGELSE"
+  | Free_Parking -> "P  FRI PARKERING"
+  | Go_To_Jail -> "↙  GÅ I FÄNGELSE"
+
+symbol_style :: Space -> Style := λspace.
+  let colour =
+    deconstruct space into
+      Go -> Palette 160
+    | Community_Chest -> Palette 25
+    | Chance -> Palette 208
+    | Income_Tax -> Palette 160
+    | Luxury_Tax -> Palette 160
+    | Jail_Visit -> Palette 208
+    | Free_Parking -> Palette 160
+    | Go_To_Jail -> Palette 25
+    | Property_Space _ -> ui_ink
+  in mappend Style.bold (Style.fg colour)
+
+space_status :: Space -> Game -> Text := λspace game.
+  deconstruct space into
+    Property_Space property -> property_status property game
+  | Go -> "INKASSERA 200 kr"
+  | Community_Chest -> "DRA ETT KORT"
+  | Chance -> "DRA ETT KORT"
+  | Income_Tax -> "BETALA 200 kr"
+  | Luxury_Tax -> "BETALA 100 kr"
+  | Jail_Visit -> "PÅ BESÖK"
+  | Free_Parking -> "FRI RAST"
+  | Go_To_Jail -> "UTAN ATT PASSERA GÅ"
+
+cell_name :: Int -> Space -> Game -> Text := λposition space game.
+  let marker = if position = (Rules.current_player game).Position then "◆" else " " in
+  "`marker``position_number position` `space`"
+
+regular_cell_row :: Cell_Row -> Int -> Space -> Game -> Markup := λrow position space game.
+  deconstruct row into
+    Top_Row -> Markup.paint (symbol_style space) (centre_width cell_width (space_symbol space))
+  | Upper_Row -> Markup.paint Style.bold (centre_width cell_width (cell_name position space game))
+  | Middle_Row -> Markup.text (centre_width cell_width (space_status space game))
+  | Lower_Row ->
+      let development =
+        deconstruct space into
+          Property_Space property -> property_development property game
+        | otherwise -> ""
+      in Markup.text (centre_width cell_width development)
+  | Bottom_Row -> Markup.text (centre_width cell_width (occupants_at position game))
+
+street_row_at :: Board_Edge -> Cell_Row -> Street_Row := λedge row.
+  deconstruct edge into
+    Bottom_Edge ->
+      deconstruct row into
+        Top_Row -> Street_Band
+      | Upper_Row -> Street_Name
+      | Middle_Row -> Street_Status
+      | Lower_Row -> Street_Development
+      | Bottom_Row -> Street_Occupants
+  | Top_Edge ->
+      deconstruct row into
+        Top_Row -> Street_Occupants
+      | Upper_Row -> Street_Development
+      | Middle_Row -> Street_Status
+      | Lower_Row -> Street_Name
+      | Bottom_Row -> Street_Band
+  | otherwise ->
+      deconstruct row into
+        Top_Row -> Street_Name
+      | Upper_Row -> Street_Status
+      | Middle_Row -> Street_Development
+      | Lower_Row -> Street_Occupants
+      | Bottom_Row -> Street_Blank
+
+street_content :: Street_Row -> Int -> Street -> Game -> Text := λrow position street game.
+  deconstruct row into
+    Street_Name -> cell_name position (Property_Space (Street_Property street)) game
+  | Street_Status -> property_status (Street_Property street) game
+  | Street_Development -> property_development (Street_Property street) game
+  | Street_Occupants -> occupants_at position game
+  | Street_Blank -> ""
+  | Street_Band -> ""
+
+street_content_markup :: Int -> Street_Row -> Int -> Street -> Game -> Markup :=
+  λwidth row position street game.
+    let body = centre_width width (street_content row position street game) in
+    deconstruct row into
+      Street_Name -> Markup.paint Style.bold body
+    | otherwise -> Markup.text body
+
+street_cell_row :: Cell_Row -> Int -> Street -> Game -> Markup := λrow position street game.
+  let edge = edge_at position in
+  let semantic = street_row_at edge row in
+  deconstruct semantic into
+    Street_Band -> band_markup street.Group cell_width
+  | otherwise ->
+      deconstruct edge into
+        Left_Edge ->
+          mappend
+            (street_content_markup (cell_width - band_width) semantic position street game)
+            (band_markup street.Group band_width)
+      | Right_Edge ->
+          mappend
+            (band_markup street.Group band_width)
+            (street_content_markup (cell_width - band_width) semantic position street game)
+      | otherwise -> street_content_markup cell_width semantic position street game
+
+cell_interior :: Cell_Row -> Int -> Game -> Markup := λrow position game.
+  perhaps (Markup.text (centre_width cell_width "OGILTIG RUTA"))
+    (λspace.
+      deconstruct space into
+        Property_Space (Street_Property street) -> street_cell_row row position street game
+      | otherwise -> regular_cell_row row position space game)
+    (Board.space_at position)
+
+cell_line :: Cell_Row -> Int -> Game -> Markup := λrow position game.
+  mappend (Markup.text "│")
+    (Markup.styled board_face_style (cell_interior row position game))
+
+horizontal_group_line :: Cell_Row -> List Int -> Game -> Markup := λrow positions game.
+  let cells = List.map (λposition. cell_line row position game) positions in
+  mappend (List.fold_left mappend mempty cells) (Markup.text "│")
+
+render_horizontal_group :: List Int -> Game -> Console Unit := λpositions game.
+  let count = List.length positions in
+  let* _ = Console.write_plain_line (horizontal_border "╭" "┬" "╮" count) in
+  let* _ = traverse_ (λrow. Console.write_line (horizontal_group_line row positions game)) cell_rows in
+  Console.write_plain_line (horizontal_border "╰" "┴" "╯" count)
+
+indented_line :: Int -> Cell_Row -> Int -> Game -> Markup := λindent row position game.
+  mappend (Markup.text (repeat_text " " indent))
+    (mappend (cell_line row position game) (Markup.text "│"))
+
+render_cell_body :: Int -> Int -> Game -> Console Unit := λindent position game.
+  traverse_ (λrow. Console.write_line (indented_line indent row position game)) cell_rows
+
+render_vertical_group_bodies :: List Int -> Game -> Console Unit := λpositions game.
+  deconstruct positions into
+    Nil -> pure ()
+  | Cons position Nil -> render_cell_body 0 position game
+  | Cons position rest ->
+      let* _ = render_cell_body 0 position game in
+      let* _ = Console.write_plain_line (single_middle 0) in
+      render_vertical_group_bodies rest game
+
+render_vertical_group :: List Int -> Game -> Console Unit := λpositions game.
+  let* _ = Console.write_plain_line (single_top 0) in
+  let* _ = render_vertical_group_bodies positions game in
+  Console.write_plain_line (single_bottom 0)
+
+special_position_group :: Int -> Perhaps Colour_Group := λposition.
+  deconstruct position into
+    0 -> This Brown
+  | 2 -> This Brown
+  | 4 -> This Brown
+  | 5 -> This Brown
+  | 7 -> This Light_Blue
+  | 10 -> This Pink
+  | 12 -> This Pink
+  | 15 -> This Pink
+  | 17 -> This Orange
+  | 20 -> This Red_Group
+  | 22 -> This Red_Group
+  | 25 -> This Red_Group
+  | 28 -> This Yellow_Group
+  | 30 -> This Green_Group
+  | 33 -> This Green_Group
+  | 35 -> This Green_Group
+  | 36 -> This Dark_Blue
+  | 38 -> This Dark_Blue
+  | otherwise -> Nope
+
+position_group :: Int -> Perhaps Colour_Group := λposition.
+  let* space = Board.space_at position in
+  deconstruct space into
+    Property_Space (Street_Property street) -> This street.Group
+  | otherwise -> special_position_group position
+
+group_anchor :: Colour_Group -> Int := λgroup.
+  deconstruct group into
+    Brown -> 0
+  | Light_Blue -> 10
+  | Pink -> 10
+  | Orange -> 20
+  | Red_Group -> 20
+  | Yellow_Group -> 30
+  | Green_Group -> 30
+  | Dark_Blue -> 0
+
+group_orientation :: Colour_Group -> Board_Group_Orientation := λgroup.
+  deconstruct group into
+    Brown -> Horizontal_Board_Group
+  | Light_Blue -> Horizontal_Board_Group
+  | Pink -> Vertical_Board_Group
+  | Orange -> Vertical_Board_Group
+  | Red_Group -> Horizontal_Board_Group
+  | Yellow_Group -> Horizontal_Board_Group
+  | Green_Group -> Vertical_Board_Group
+  | Dark_Blue -> Vertical_Board_Group
+
+group_candidates :: Colour_Group -> List Int := λgroup.
+  deconstruct group into
+    Brown -> from [5; 4; 3; 2; 1; 0]
+  | Light_Blue -> from [10; 9; 8; 7; 6]
+  | Pink -> from [15; 14; 13; 12; 11; 10]
+  | Orange -> from [20; 19; 18; 17; 16]
+  | Red_Group -> from [20; 21; 22; 23; 24; 25]
+  | Yellow_Group -> from [26; 27; 28; 29; 30]
+  | Green_Group -> from [30; 31; 32; 33; 34; 35]
+  | Dark_Blue -> from [36; 37; 38; 39; 0]
+
+street_belongs_to :: Colour_Group -> Int -> Bool := λgroup position.
+  Perhaps.is_this_and (Board.space_at position) (λspace.
+    deconstruct space into
+      Property_Space (Street_Property street) -> street.Group = group
+    | otherwise -> false)
+
+position_belongs_in_view :: Colour_Group -> Int -> Int -> Bool := λgroup current position.
+  position = group_anchor group or position = current or street_belongs_to group position
+
+local_board_view :: Int -> Perhaps Local_Board_View := λposition.
+  let+ group = position_group position in
+  { View_Orientation := group_orientation group
+    View_Positions := List.filter (position_belongs_in_view group position) (group_candidates group)
+  } :: Local_Board_View
+
+render_local_board :: Int -> Game -> Console Unit := λposition game.
+  let view = Perhaps.expect "Monopoly invariant: player is outside the board" (local_board_view position) in
+  deconstruct view.View_Orientation into
+    Horizontal_Board_Group -> render_horizontal_group view.View_Positions game
+  | Vertical_Board_Group -> render_vertical_group view.View_Positions game
+
+pause :: Unit -> Console Unit := λ_.
+  let* _ = Console.write_plain_line "Tryck valfri tangent för att fortsätta." in
+  let* _ = Console.read_key in
+  Console.write_plain ""
+
+render_board :: Game -> Console Unit := λgame.
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "SPELPLAN — NÄROMRÅDE" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = render_local_board (Rules.current_player game).Position game in
+  let* _ = Console.new_line in
+  pause ()
+
+Status_Choice ::=
+    View_Player_Status Player_Id
+  | Close_Status
+  | Invalid_Status_Choice
+
+status_choice_for_number :: Int -> Game -> Status_Choice := λnumber game.
+  perhaps Invalid_Status_Choice
+    (λplayer. View_Player_Status player.Id)
+    (Rules.find_player (Player_Id number) game)
+
+status_choice_for_key :: Text -> Game -> Status_Choice := λkey game.
+  deconstruct key into
+    "1" -> status_choice_for_number 1 game
+  | "2" -> status_choice_for_number 2 game
+  | "3" -> status_choice_for_number 3 game
+  | "4" -> status_choice_for_number 4 game
+  | "x" -> Close_Status
+  | otherwise -> Invalid_Status_Choice
+
+render_status_choice :: Player -> Game -> Console Unit := λplayer game.
+  let deed_count = List.length (Rules.titles_of player.Id game) in
+  let state = if player.Bankrupt then "KONKURS" else "`money player.Cash` · `deed_count` lagfarter" in
+  Console.write_plain_line "[`Player_Id.number player.Id`] `player.Name` · `state`"
+
+render_player_status :: Player_Id -> Game -> Console Unit := λowner game.
+  let player = Perhaps.expect "Monopoly invariant: status player is absent" (Rules.find_player owner game) in
+  let holdings = Rules.titles_of player.Id game in
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "`player.Name` — OFFENTLIGA TILLGÅNGAR" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = Console.write_plain_line "Kontanter: `money player.Cash`" in
+  let* _ = Console.write_plain_line "Position: `player.Position`, `position_name player.Position`" in
+  let* _ = Console.write_plain_line "Frikort: `List.length player.Escape_Cards`" in
+  let* _ = Console.new_line in
+  let* _ = if List.is_empty holdings
+    then Console.write_plain_line "Inga lagfarter."
+    else render_title_sections Public_Title_Listing holdings game
+  in
+  pause ()
+
+render_status :: Game -> Console Unit := λgame.
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "SPELARE — OFFENTLIGA TILLGÅNGAR" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = traverse_ (λplayer. render_status_choice player game) game.Players in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "Välj spelare [1–`List.length game.Players`]  [x] tillbaka" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character key ->
+      deconstruct status_choice_for_key key game into
+        View_Player_Status player ->
+          let* _ = render_player_status player game in
+          render_status game
+      | Close_Status -> Console.write_plain ""
+      | Invalid_Status_Choice -> render_status game
+  | otherwise -> render_status game
+
+render_help :: Unit -> Console Unit := λ_.
+  Console.lines
+    (List.map Markup.text
+      (from
+        [ "TANGENTER"
+          "  r  slå tärningarna"
+          "  k/a  köp eller auktionera en ledig egendom"
+          "  b  skriv ett valfritt auktionsbud och avsluta beloppet med Enter"
+          "  p  passa i auktion eller betala en skuld"
+          "  m  öppna lagfartsmenyn för byggande, försäljning och lån"
+          "  t  föreslå ett byte av lagfarter, pengar och frikort"
+          "  w  spara spelet vid en säker turgräns (Före slaget)"
+          "  f/c  betala fängelseböter eller använd frikort"
+          "  e  avsluta turen"
+          "  v/s/h/q  spelplan, offentliga tillgångar, hjälp, avsluta"
+          "Alla spelmenyer läser exakt en tangent utan Enter."
+        ]))
+
+
+(* ---------------------------------------------------------- key-driven menus *)
+
+input_for_key :: Text -> Game -> Ui_Input := λkey game.
+  deconstruct key into
+    "v" -> Dispatch Show_Board
+  | "s" -> Dispatch Show_Status
+  | "h" -> Dispatch Show_Help
+  | "q" -> Dispatch Quit_Game
+  | "w" -> Open_Save
+  | "t" ->
+      deconstruct game.Phase into
+        Auctioning _ -> Dispatch (Invalid_Input Unsupported_Key)
+      | Finished _ -> Dispatch Quit_Game
+      | otherwise -> Open_Trade
+  | otherwise ->
+    deconstruct game.Phase into
+      Before_Roll ->
+        deconstruct key into
+          "r" -> Dispatch Roll_Dice
+        | "f" -> Dispatch Pay_Jail_Fine
+        | "c" -> Dispatch Use_Escape_Card
+        | "m" -> Open_Management
+        | otherwise -> Dispatch (Invalid_Input (Unknown_Key key))
+    | Offering _ ->
+        deconstruct key into
+          "k" -> Dispatch Buy_Property
+        | "a" -> Dispatch Decline_Property
+        | "m" -> Open_Management
+        | otherwise -> Dispatch (Invalid_Input (Unknown_Key key))
+    | Auctioning _ ->
+        deconstruct key into
+          "p" -> Dispatch Pass_Auction
+        | "m" -> Open_Management
+        | otherwise -> Dispatch (Invalid_Input (Unknown_Key key))
+    | After_Roll ->
+        deconstruct key into
+          "e" -> Dispatch End_Turn
+        | "m" -> Open_Management
+        | otherwise -> Dispatch (Invalid_Input (Unknown_Key key))
+    | Paying _ ->
+        deconstruct key into
+          "p" -> Dispatch Pay_Debt
+        | "k" -> Dispatch Declare_Bankruptcy
+        | "m" -> Open_Management
+        | otherwise -> Dispatch (Invalid_Input (Unknown_Key key))
+    | Finished _ -> Dispatch Quit_Game
+
+return_input :: Ui_Input -> Console Ui_Input := λinput.
+  fmap (const input) (Console.write_plain "")
+
+read_auction_bid :: Game -> Console Ui_Input := λgame.
+  let* screen = Console.size in
+  let row = perhaps 1 (λsize. max 1 (size.Rows - 1)) screen in
+  let* _ = Console.at row 1 (Markup.text "") in
+  let* entered = Console.prompt_or "" (Markup.text "Bud i kronor: ") in
+  deconstruct parse_amount entered into
+    This amount -> return_input (Dispatch (Bid amount))
+  | Nope -> return_input (Dispatch (Invalid_Input Invalid_Amount))
+
+read_game_input :: Game -> Console Ui_Input := λgame.
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character key ->
+      deconstruct game.Phase into
+        Auctioning _ -> if key = "b" then read_auction_bid game else return_input (input_for_key key game)
+      | otherwise -> return_input (input_for_key key game)
+  | otherwise -> return_input (Dispatch (Invalid_Input Unsupported_Key))
+
+key_number :: Text -> Perhaps Int := λkey.
+  deconstruct key into
+    "1" -> This 1
+  | "2" -> This 2
+  | "3" -> This 3
+  | "4" -> This 4
+  | "5" -> This 5
+  | "6" -> This 6
+  | "7" -> This 7
+  | "8" -> This 8
+  | "9" -> This 9
+  | "a" -> This 10
+  | "b" -> This 11
+  | "c" -> This 12
+  | "d" -> This 13
+  | "e" -> This 14
+  | "f" -> This 15
+  | "g" -> This 16
+  | "h" -> This 17
+  | "i" -> This 18
+  | "j" -> This 19
+  | "k" -> This 20
+  | "l" -> This 21
+  | "m" -> This 22
+  | "n" -> This 23
+  | "o" -> This 24
+  | "p" -> This 25
+  | "q" -> This 26
+  | "r" -> This 27
+  | "s" -> This 28
+  | otherwise -> Nope
+
+title_key :: Int -> Text := λnumber.
+  deconstruct number into
+    1 -> "1" | 2 -> "2" | 3 -> "3" | 4 -> "4" | 5 -> "5"
+  | 6 -> "6" | 7 -> "7" | 8 -> "8" | 9 -> "9" | 10 -> "a"
+  | 11 -> "b" | 12 -> "c" | 13 -> "d" | 14 -> "e" | 15 -> "f"
+  | 16 -> "g" | 17 -> "h" | 18 -> "i" | 19 -> "j" | 20 -> "k"
+  | 21 -> "l" | 22 -> "m" | 23 -> "n" | 24 -> "o" | 25 -> "p"
+  | 26 -> "q" | 27 -> "r" | 28 -> "s"
+  | otherwise -> "?"
+
+Title_Section ::=
+    Colour_Title_Section Colour_Group
+  | Station_Title_Section
+  | Utility_Title_Section
+
+Title_Listing_Mode ::= Public_Title_Listing | Selectable_Title_Listing
+
+title_sections :: List Title_Section :=
+  from
+    [ Colour_Title_Section Brown
+      Colour_Title_Section Light_Blue
+      Colour_Title_Section Pink
+      Colour_Title_Section Orange
+      Colour_Title_Section Red_Group
+      Colour_Title_Section Yellow_Group
+      Colour_Title_Section Green_Group
+      Colour_Title_Section Dark_Blue
+      Station_Title_Section
+      Utility_Title_Section
+    ]
+
+title_in_section :: Title_Section -> Title -> Bool := λsection title.
+  Perhaps.is_this_and (Board.property_at title.Deed) (λproperty.
+    deconstruct section, property into
+      Colour_Title_Section wanted, Street_Property street -> street.Group = wanted
+    | Station_Title_Section, Station_Property _ -> true
+    | Utility_Title_Section, Utility_Property _ -> true
+    | otherwise -> false)
+
+titles_in_section :: Title_Section -> List Title -> List Title := λsection titles.
+  List.filter (title_in_section section) titles
+
+grouped_titles :: List Title -> List Title := λtitles.
+  List.bind (λsection. titles_in_section section titles) title_sections
+
+title_section_name :: Title_Section -> Text := λsection.
+  deconstruct section into
+    Colour_Title_Section group -> colour_group_label group
+  | Station_Title_Section -> "STATIONER"
+  | Utility_Title_Section -> "VERK"
+
+title_section_colour :: Title_Section -> Colour := λsection.
+  deconstruct section into
+    Colour_Title_Section group -> street_colour group
+  | Station_Title_Section -> Palette 145
+  | Utility_Title_Section -> Palette 44
+
+title_section_ink :: Title_Section -> Colour := λsection.
+  deconstruct section into
+    Colour_Title_Section Light_Blue -> Palette 234
+  | Colour_Title_Section Orange -> Palette 234
+  | Colour_Title_Section Yellow_Group -> Palette 234
+  | Station_Title_Section -> Palette 234
+  | Utility_Title_Section -> Palette 234
+  | otherwise -> Palette 255
+
+management_box_width :: Int := 62
+management_box_border :: Text := repeat_text "─" management_box_width
+title_section_header :: Title_Section -> List Markup := λsection.
+  let colour = title_section_colour section in
+  let title_style =
+    mappend Style.bold
+      (mappend (Style.fg (title_section_ink section)) (Style.bg colour))
+  in
+  let middle =
+    mappend (Markup.text "│")
+      (mappend
+        (Markup.paint title_style (centre_width management_box_width (title_section_name section)))
+        (Markup.text "│"))
+  in
+  from
+    [ Markup.text "╭`management_box_border`╮"
+      middle
+      Markup.text "├`management_box_border`┤"
+    ]
+
+render_title_entry :: Title_Listing_Mode -> (Title, Int) -> Game -> Console Unit := λmode (title, index) game.
+  let prefix =
+    deconstruct mode into
+      Public_Title_Listing -> " •"
+    | Selectable_Title_Listing -> " [`title_key (index + 1)`]"
+  in
+  let body = fit_width management_box_width "`prefix` `title_text_with_group false title game`" in
+  Console.write_plain_line "│`body`│"
+
+render_title_section :: Title_Listing_Mode -> Title_Section -> List (Title, Int) -> Game -> Console Unit := λmode section numbered game.
+  let entries = List.filter (λ(title, _). title_in_section section title) numbered in
+  if List.is_empty entries then pure () else
+    let* _ = Console.lines (title_section_header section) in
+    let* _ = traverse_ (λentry. render_title_entry mode entry game) entries in
+    let* _ = Console.write_plain_line "╰`management_box_border`╯" in
+    Console.new_line
+
+render_title_sections :: Title_Listing_Mode -> List Title -> Game -> Console Unit := λmode titles game.
+  let numbered = List.zip_with_index (grouped_titles titles) in
+  traverse_ (λsection. render_title_section mode section numbered game) title_sections
+
+return_game :: Game -> Console Game := λgame.
+  fmap (const game) (Console.write_plain "")
+
+deed_action_menu :: Title -> Game -> Console Game := λtitle game.
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "LAGFART" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = Console.write_plain_line "`title_text title game`" in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "[b] bygg  [s] sälj byggnad  [m] belåna  [r] lös lån  [x] avbryt" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character key ->
+      deconstruct key into
+        "b" -> return_game (Rules.apply (Build_House title.Deed) game)
+      | "s" -> return_game (Rules.apply (Sell_House title.Deed) game)
+      | "m" -> return_game (Rules.apply (Mortgage title.Deed) game)
+      | "r" -> return_game (Rules.apply (Redeem title.Deed) game)
+      | "x" -> return_game game
+      | otherwise -> deed_action_menu title game
+  | otherwise -> deed_action_menu title game
+
+management_menu :: Game -> Console Game := λgame.
+  let owner = Rules.management_actor game in
+  let holdings = Rules.titles_of owner game in
+  let ordered = grouped_titles holdings in
+  let count = List.length holdings in
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "FÖRVALTA LAGFARTER — `Rules.player_name owner game`" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = if count = 0
+    then Console.write_plain_line "Du äger inga lagfarter."
+    else render_title_sections Selectable_Title_Listing holdings game
+  in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "Välj lagfart [1–9/a–s]  [x] tillbaka" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character key ->
+      if key = "x" then return_game game
+      else
+        deconstruct key_number key into
+          Nope -> management_menu game
+        | This number ->
+            let selected =
+              let+ title, index =
+                List.find
+                  (λ(_, index). index = number - 1)
+                  (List.zip_with_index ordered)
+              in title
+            in
+            deconstruct selected into
+              This title -> deed_action_menu title game
+            | Nope -> management_menu game
+  | otherwise -> management_menu game
+
+
+(* --------------------------------------------------------------- trading *)
+
+trade_opponents :: Player_Id -> Game -> List Player := λproposer game.
+  List.filter (λplayer. not player.Bankrupt and not (player.Id = proposer)) game.Players
+
+select_trade_opponent :: Player_Id -> Game -> Console (Perhaps Player_Id) := λproposer game.
+  let opponents = trade_opponents proposer game in
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "HANDEL — VÄLJ MOTPART" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = traverse_ (λplayer. Console.write_plain_line "[`Player_Id.number player.Id`] `player.Name` · `money player.Cash`") opponents in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "Välj spelare  [x] avbryt" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character "x" -> pure Nope
+  | Character key ->
+      deconstruct key_number key into
+        Nope -> select_trade_opponent proposer game
+      | This number ->
+          deconstruct List.find (λplayer. Player_Id.number player.Id = number) opponents into
+            This player -> pure (This player.Id)
+          | Nope -> select_trade_opponent proposer game
+  | otherwise -> select_trade_opponent proposer game
+
+toggle_trade_deed :: Property_Id -> List Property_Id -> List Property_Id := λdeed selected.
+  let (found, remaining) = List.remove_first_if (λchosen. chosen = deed) selected in
+  deconstruct found into Nope -> Cons deed selected | This _ -> remaining
+
+trade_deed_marker :: Property_Id -> List Property_Id -> Text := λdeed selected.
+  if Rules.deed_is_in deed selected then "✓" else " "
+
+render_trade_title_choice :: List Property_Id -> Game -> (Title, Int) -> Console Unit := λselected game (title, index).
+  Console.write_plain_line
+    "[`title_key (index + 1)`] [`trade_deed_marker title.Deed selected`] `title_text title game`"
+
+select_trade_titles :: Player_Id -> List Property_Id -> Game -> Console (Perhaps (List Property_Id)) := λowner selected game.
+  let titles = grouped_titles (Rules.titles_of owner game) in
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "VÄLJ LAGFARTER — `Rules.player_name owner game`" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = if List.is_empty titles
+    then Console.write_plain_line "Inga lagfarter."
+    else traverse_ (render_trade_title_choice selected game) (List.zip_with_index titles)
+  in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "Tryck en lagfart för att växla markering  [0] klar  [x] avbryt" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character "0" -> pure (This selected)
+  | Character "x" -> pure Nope
+  | Character key ->
+      deconstruct key_number key into
+        Nope -> select_trade_titles owner selected game
+      | This number ->
+          deconstruct List.find (λ(_, index). index = number - 1) (List.zip_with_index titles) into
+            This (title, _) -> select_trade_titles owner (toggle_trade_deed title.Deed selected) game
+          | Nope -> select_trade_titles owner selected game
+  | otherwise -> select_trade_titles owner selected game
+
+card_is_selected :: Card_Source -> List Card_Source -> Bool := λsource selected.
+  Perhaps.is_this_and (List.find (λcard. card = source) selected) (const true)
+
+toggle_trade_card :: Card_Source -> List Card_Source -> List Card_Source := λsource selected.
+  let (found, remaining) = List.remove_first_if (λcard. card = source) selected in
+  deconstruct found into Nope -> Cons source selected | This _ -> remaining
+
+render_trade_card_choice :: List Card_Source -> (Card_Source, Int) -> Console Unit := λselected (source, index).
+  let marker = if card_is_selected source selected then "✓" else " " in
+  Console.write_plain_line "[`index + 1`] [`marker`] Frikort · `card_source_name source`"
+
+select_trade_cards :: Player_Id -> List Card_Source -> Game -> Console (Perhaps (List Card_Source)) := λowner selected game.
+  let cards = (Perhaps.expect "Monopoly invariant: trade player is absent" (Rules.find_player owner game)).Escape_Cards in
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "VÄLJ FRIKORT — `Rules.player_name owner game`" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = if List.is_empty cards
+    then Console.write_plain_line "Inga frikort."
+    else traverse_ (render_trade_card_choice selected) (List.zip_with_index cards)
+  in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "Tryck ett kort för att växla markering  [0] klar  [x] avbryt" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character "0" -> pure (This selected)
+  | Character "x" -> pure Nope
+  | Character key ->
+      deconstruct key_number key into
+        Nope -> select_trade_cards owner selected game
+      | This number ->
+          deconstruct List.find (λ(_, index). index = number - 1) (List.zip_with_index cards) into
+            This (source, _) -> select_trade_cards owner (toggle_trade_card source selected) game
+          | Nope -> select_trade_cards owner selected game
+  | otherwise -> select_trade_cards owner selected game
+
+read_trade_cash :: Player_Id -> Game -> Console Int := λowner game.
+  let player = Perhaps.expect "Monopoly invariant: trade player is absent" (Rules.find_player owner game) in
+  let* _ = Console.clear in
+  let* entered = Console.prompt_or "0" (Markup.text "Pengar från `player.Name` (0–`player.Cash` kr): ") in
+  deconstruct parse_amount entered into
+    This amount -> if amount <= player.Cash then pure amount else read_trade_cash owner game
+  | Nope -> read_trade_cash owner game
+
+trade_title_names :: Trade_Bundle -> Text := λbundle.
+  deconstruct bundle.Trade_Titles into
+    Nil -> "—"
+  | deeds -> List.text ", " (List.map property_name deeds)
+
+trade_card_names :: Trade_Bundle -> Text := λbundle.
+  deconstruct bundle.Trade_Escape_Cards into
+    Nil -> "—"
+  | cards -> List.text ", " (List.map (λsource. "frikort `card_source_name source`") cards)
+
+render_trade_bundle :: Text -> Player_Id -> Trade_Bundle -> Game -> Console Unit := λheading owner bundle game.
+  let* _ = Console.write_plain_line "`heading` · `Rules.player_name owner game`" in
+  let* _ = Console.write_plain_line "  Lagfarter: `trade_title_names bundle`" in
+  let* _ = Console.write_plain_line "  Pengar:    `bundle.Trade_Cash` kr" in
+  Console.write_plain_line "  Frikort:   `trade_card_names bundle`"
+
+edit_trade_bundle :: Text -> Player_Id -> Trade_Bundle -> Game -> Console (Perhaps Trade_Bundle) := λheading owner bundle game.
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "`heading`" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = render_trade_bundle "PAKET" owner bundle game in
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "[l] lagfarter  [p] pengar  [f] frikort  [0] klar  [x] avbryt" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character "l" ->
+      let* selected = select_trade_titles owner bundle.Trade_Titles game in
+      deconstruct selected into
+        Nope -> pure Nope
+      | This titles -> edit_trade_bundle heading owner { bundle: Trade_Titles := titles } game
+  | Character "p" ->
+      let* cash = read_trade_cash owner game in
+      edit_trade_bundle heading owner { bundle: Trade_Cash := cash } game
+  | Character "f" ->
+      let* selected = select_trade_cards owner bundle.Trade_Escape_Cards game in
+      deconstruct selected into
+        Nope -> pure Nope
+      | This cards -> edit_trade_bundle heading owner { bundle: Trade_Escape_Cards := cards } game
+  | Character "0" -> pure (This bundle)
+  | Character "x" -> pure Nope
+  | otherwise -> edit_trade_bundle heading owner bundle game
+
+render_trade_proposal :: Text -> Trade_Proposal -> Game -> Console Unit := λheading proposal game.
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "`heading`" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = render_trade_bundle "GER" proposal.Trade_Proposer proposal.Trade_Offered game in
+  let* _ = Console.new_line in
+  render_trade_bundle "GER" proposal.Trade_Recipient proposal.Trade_Requested game
+
+ask_trade_acceptance :: Trade_Proposal -> Game -> Console Game := λproposal game.
+  let* _ = Console.new_line in
+  let* _ = Console.write_plain_line "[k] acceptera  [a] avböj" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character "k" -> return_game (Rules.apply (Execute_Trade proposal) game)
+  | Character "a" -> return_game (Rules.apply (Decline_Trade proposal.Trade_Recipient) game)
+  | otherwise -> ask_trade_acceptance proposal game
+
+resolve_trade_proposal :: Trade_Proposal -> Game -> Console Game := λraw game.
+  let proposal = Rules.normalize_trade raw in
+  deconstruct Rules.validate_trade proposal game into
+    This _ -> return_game (Rules.apply (Execute_Trade proposal) game)
+  | Nope ->
+      let recipient = Perhaps.expect "Monopoly invariant: trade recipient is absent" (Rules.find_player proposal.Trade_Recipient game) in
+      deconstruct recipient.Control into
+        Human_Control ->
+          let* _ = render_trade_proposal "BYTESFÖRSLAG TILL `recipient.Name`" proposal game in
+          ask_trade_acceptance proposal game
+      | Npc_Control strategy ->
+          let* _ = render_trade_proposal "`recipient.Name` ÖVERVÄGER FÖRSLAGET" proposal game in
+          let* _ = Console.delay 650 in
+          deconstruct Npc.respond_to_trade strategy proposal game into
+            Accept_Trade -> return_game (Rules.apply (Execute_Trade proposal) game)
+          | Reject_Trade -> return_game (Rules.apply (Decline_Trade proposal.Trade_Recipient) game)
+          | Counter_Trade counter ->
+              let* _ = render_trade_proposal "MOTBUD FRÅN `recipient.Name`" counter game in
+              ask_trade_acceptance counter game
+
+trade_menu :: Game -> Console Game := λgame.
+  let proposer = game.Current in
+  let* opponent = select_trade_opponent proposer game in
+  deconstruct opponent into
+    Nope -> return_game game
+  | This recipient ->
+      let* offered = edit_trade_bundle "VAD VILL DU GE?" proposer Trade_Bundle.empty game in
+      deconstruct offered into
+        Nope -> return_game game
+      | This offer ->
+          let* requested = edit_trade_bundle "VAD VILL DU HA?" recipient Trade_Bundle.empty game in
+          deconstruct requested into
+            Nope -> return_game game
+          | This request ->
+              let proposal =
+                { Trade_Proposer := proposer
+                  Trade_Recipient := recipient
+                  Trade_Offered := offer
+                  Trade_Requested := request
+                } :: Trade_Proposal
+              in resolve_trade_proposal proposal game
+
+
+(* ---------------------------------------------------------- save / resume *)
+
+default_save_path :: Text := "monopoly.save"
+
+save_game_menu :: Game -> Console Game := λgame.
+  let* _ = Console.clear in
+  if not (Persistence.can_save game) then
+    let* _ = Console.write_plain_line "Spelet kan sparas i fasen Före slaget." in
+    let* _ = pause () in
+    return_game game
+  else
+    let* path = Console.prompt_or default_save_path (Markup.text "Spara som [`default_save_path`]: ") in
+    let* result = Console.lift_io (Persistence.save path game) in
+    let* _ =
+      deconstruct result into
+        Return _ -> Console.write_plain_line "Spelet sparades i `path`."
+      | Fault problem -> Console.write_plain_line "Kunde inte spara: `problem`"
+    in
+    let* _ = pause () in
+    return_game game
+
+
+(* --------------------------------------------------------------- game loop *)
+
+game_loop :: Ui_Theme -> Game -> Console Unit := λtheme game.
+  if game.Quit then Console.write_plain_line "Spelet avslutades." else
+    deconstruct Npc.automation_command game into
+      This command ->
+        let* _ = render_turn theme game in
+        let* _ = Console.delay 450 in
+        game_loop theme (Rules.apply command game)
+    | Nope ->
+        deconstruct game.Pending_Cards into
+          Cons reveal _ ->
+            let* _ = render_card theme reveal in
+            game_loop theme (Rules.apply Dismiss_Card game)
+        | Nil ->
+            let* _ = render_turn theme game in
+            let* input = read_game_input game in
+            deconstruct input into
+              Open_Management ->
+                let* managed = management_menu game in
+                game_loop theme managed
+            | Open_Trade ->
+                let* traded = trade_menu game in
+                game_loop theme traded
+            | Open_Save ->
+                let* saved = save_game_menu game in
+                game_loop theme saved
+            | Dispatch command ->
+                deconstruct command into
+                  Show_Board -> let* _ = render_board game in game_loop theme game
+                | Show_Status -> let* _ = render_status game in game_loop theme game
+                | Show_Help -> let* _ = Console.clear in let* _ = render_help () in let* _ = pause () in game_loop theme game
+                | otherwise -> game_loop theme (Rules.apply command game)
+
+npc_setup :: Int -> Player_Setup := λnumber.
+  deconstruct number into
+    2 -> { Setup_Name := Player_Name "Alva"; Setup_Control := Npc_Control Cautious_Npc }
+  | 3 -> { Setup_Name := Player_Name "Bertil"; Setup_Control := Npc_Control Balanced_Npc }
+  | otherwise -> { Setup_Name := Player_Name "Cleo"; Setup_Control := Npc_Control Bold_Npc }
+
+read_player_count :: Unit -> Console Int := λ_.
+  let* _ = Console.write_plain "Antal spelare [2–4]: " in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character "2" -> let* _ = Console.new_line in pure 2
+  | Character "3" -> let* _ = Console.new_line in pure 3
+  | Character "4" -> let* _ = Console.new_line in pure 4
+  | otherwise ->
+      let* _ = Console.write_plain_line " Välj 2, 3 eller 4." in
+      read_player_count ()
+
+read_additional_players :: Int -> Int -> Console (List Player_Setup) := λnumber total.
+  if number > total then pure Nil else
+    let* entered = Console.prompt_or "" (Markup.text "Namn på spelare `number` (tomt = NPC): ") in
+    let setup =
+      if entered = "" then npc_setup number
+      else { Setup_Name := Player_Name entered; Setup_Control := Human_Control }
+    in
+    let* rest = read_additional_players (number + 1) total in
+    pure (Cons setup rest)
+
+new_game_setup :: Ui_Theme -> Int -> Console Unit := λtheme seed.
+  let* _ = Console.write_plain_line "Svenskt text-Monopol — 2–4 människor och NPC:er" in
+  let* count = read_player_count () in
+  let* first = Console.prompt_or "Spelare 1" (Markup.text "Namn på spelare 1 (människa): ") in
+  let first_name = if first = "" then "Spelare 1" else first in
+  let first_setup = { Setup_Name := Player_Name first_name; Setup_Control := Human_Control } in
+  let* others = read_additional_players 2 count in
+  game_loop theme (Rules.new_game (Cons first_setup others) seed)
+
+start_menu :: Ui_Theme -> Int -> Console Unit := λtheme seed.
+  let* _ = Console.clear in
+  let* _ = Console.write_plain_line "Svenskt text-Monopol" in
+  let* _ = Console.write_plain_line "========================================" in
+  let* _ = Console.write_plain_line "[n] nytt spel  [l] ladda sparat spel  [q] avsluta" in
+  let* pressed = Console.read_key in
+  deconstruct pressed into
+    Character "n" ->
+      let* _ = Console.clear in
+      new_game_setup theme seed
+  | Character "l" ->
+      let* _ = Console.clear in
+      let* path = Console.prompt_or default_save_path (Markup.text "Ladda [`default_save_path`]: ") in
+      let* loaded = Console.lift_io (Persistence.load path) in
+      deconstruct loaded into
+        Return game -> game_loop theme game
+      | Fault problem ->
+          let* _ = Console.write_plain_line "Kunde inte ladda: `problem`" in
+          let* _ = pause () in
+          start_menu theme seed
+  | Character "q" -> Console.write_plain_line "Spelet avslutades."
+  | otherwise -> start_menu theme seed
+
+welcome :: Int -> Console Unit := λseed.
+  let* theme = read_ui_theme in
+  start_menu theme seed
+
+start :: Int -> Unit := λseed.
+  if Domain.Board.Rule_Tests.run () then
+    IO.unsafe_run_IO
+      (Console.run
+        (Console.in_alternate_screen
+          (Console.with_cursor_hidden
+            (Console.in_raw_mode (welcome seed)))))
+  else omg_wtf_bbq "Monopoly rule verification failed"
