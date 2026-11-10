@@ -462,22 +462,10 @@ fn c_string_escape(s: &str) -> String {
     out
 }
 
-// A `VChar('...')` C char constant for a Marmelade char. A raw newline, quote, or
-// backslash cannot appear literally inside a char constant, so escape those (plus the
-// common control escapes); printable ASCII is emitted verbatim. Everything else --
-// other control characters and non-ASCII -- becomes a fixed-width octal escape of the
-// low byte, matching the runtime's single-byte `Char` (`as_char` masks to 0xFF).
+// Emit a Unicode scalar directly. `UINT32_C` avoids implementation-defined C source
+// encodings and matches the runtime's full-width immediate Char representation.
 fn c_char_literal(c: char) -> String {
-    let body = match c {
-        '\'' => "\\'".to_owned(),
-        '\\' => "\\\\".to_owned(),
-        '\n' => "\\n".to_owned(),
-        '\t' => "\\t".to_owned(),
-        '\r' => "\\r".to_owned(),
-        c if (0x20..0x7f).contains(&(c as u32)) => c.to_string(),
-        c => format!("\\{:03o}", (c as u32) & 0xFF),
-    };
-    format!("VChar('{body}')")
+    format!("VChar(UINT32_C(0x{:X}))", c as u32)
 }
 
 fn surface_name(q: &QualifiedName) -> String {

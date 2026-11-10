@@ -102,8 +102,29 @@ Value prim_show_float(Value x) {
 }
 
 Value prim_show_char(Value x) {
-    char c = as_char(x);
-    return mk_textn(&c, 1);
+    uint32_t c = as_char(x);
+    char bytes[4];
+    size_t length;
+    if (c <= 0x7Fu) {
+        bytes[0] = (char)c;
+        length = 1;
+    } else if (c <= 0x7FFu) {
+        bytes[0] = (char)(0xC0u | (c >> 6));
+        bytes[1] = (char)(0x80u | (c & 0x3Fu));
+        length = 2;
+    } else if (c <= 0xFFFFu) {
+        bytes[0] = (char)(0xE0u | (c >> 12));
+        bytes[1] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+        bytes[2] = (char)(0x80u | (c & 0x3Fu));
+        length = 3;
+    } else {
+        bytes[0] = (char)(0xF0u | (c >> 18));
+        bytes[1] = (char)(0x80u | ((c >> 12) & 0x3Fu));
+        bytes[2] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+        bytes[3] = (char)(0x80u | (c & 0x3Fu));
+        length = 4;
+    }
+    return mk_textn(bytes, length);
 }
 
 // Display of a Text is the Text itself -- immutable OBJ_SLICE, so returning it is a
@@ -180,12 +201,37 @@ UNOP(builtin_print_endline, prim_print_endline);
 static Value tfr_3(Value self, Value s) {
     Value f = env_get(self, 0);
     Value acc = env_get(self, 1);
-    // Text is an OBJ_SLICE; fold right over its bytes. `s` is a live stack Value, so its
-    // owner survives the `apply` collections -- re-read each byte via `slice_get_u8`.
-    // (Byte-granular for now, matching the previous behaviour; a UTF-8-decoding fold is
-    // the later native fast-path.)
-    for (size_t k = slice_len(s); k-- > 0;) {
-        acc = apply(apply(f, VChar(slice_get_u8(s, k))), acc);
+    // Text is valid UTF-8. Walk backwards to the preceding lead byte, decode one
+    // scalar, and pass that Char to the fold. `s` remains a live stack Value across
+    // `apply`; re-reading through the slice API avoids retaining a movable pointer.
+    size_t end = slice_len(s);
+    while (end > 0) {
+        size_t start = end - 1;
+        while (start > 0 && (slice_get_u8(s, start) & 0xC0u) == 0x80u) {
+            start--;
+        }
+
+        uint8_t b0 = slice_get_u8(s, start);
+        uint32_t scalar;
+        size_t width = end - start;
+        if (width == 1) {
+            scalar = b0;
+        } else if (width == 2) {
+            scalar = ((uint32_t)(b0 & 0x1Fu) << 6)
+                   | (uint32_t)(slice_get_u8(s, start + 1) & 0x3Fu);
+        } else if (width == 3) {
+            scalar = ((uint32_t)(b0 & 0x0Fu) << 12)
+                   | ((uint32_t)(slice_get_u8(s, start + 1) & 0x3Fu) << 6)
+                   | (uint32_t)(slice_get_u8(s, start + 2) & 0x3Fu);
+        } else {
+            scalar = ((uint32_t)(b0 & 0x07u) << 18)
+                   | ((uint32_t)(slice_get_u8(s, start + 1) & 0x3Fu) << 12)
+                   | ((uint32_t)(slice_get_u8(s, start + 2) & 0x3Fu) << 6)
+                   | (uint32_t)(slice_get_u8(s, start + 3) & 0x3Fu);
+        }
+
+        acc = apply(apply(f, VChar(scalar)), acc);
+        end = start;
     }
     return acc;
 }

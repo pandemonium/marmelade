@@ -351,6 +351,22 @@ FOREIGN_DECL(Value, Root_Stdlib_Console_Terminal_raw_flush, Value, ignored, {
     return VUnit();
 })
 
+// raw_delay : Int -> Unit
+// `poll` with no descriptors is POSIX's millisecond sleep.  Mark the wait as blocking
+// so the collector never waits for this thread to reach a poll point while it sleeps.
+FOREIGN_DECL(Value, Root_Stdlib_Console_Terminal_raw_delay, int64_t, milliseconds, {
+    int timeout = milliseconds <= 0 ? 0 : (int)milliseconds;
+    int result;
+    do {
+        enter_blocking_call();
+        result = poll(NULL, 0, timeout);
+        int poll_errno = errno;
+        leave_blocking_call();
+        if (result >= 0 || poll_errno != EINTR) break;
+    } while (true);
+    return VUnit();
+})
+
 // ------------------------------------------------------------------------ queries
 
 // raw_is_tty : Unit -> Bool   (is INPUT a terminal -- the question raw mode turns on)

@@ -187,7 +187,7 @@ int64_t now_millis(void);
 static inline Value VInt(int64_t x)     { return (Value){((uint64_t)x << 1) | IMM_TAG}; }
 static inline Value VText(const char *s){ return mk_text(s); }
 static inline Value VBool(bool x)       { return (Value){((uint64_t)(x ? 1u : 0u) << 1) | IMM_TAG}; }
-static inline Value VChar(char x)       { return (Value){((uint64_t)(uint8_t)x << 1) | IMM_TAG}; }
+static inline Value VChar(uint32_t x)   { return (Value){((uint64_t)x << 1) | IMM_TAG}; }
 static inline Value VUnit_(void)        { return (Value){IMM_TAG}; }
 #define VUnit() (VUnit_())
 static inline Value VObject(void *p)    { return (Value){(uint64_t)(uintptr_t)p}; }
@@ -226,7 +226,7 @@ static inline Value VFloat(double x)    { return mk_float(x); }
 // carries no tag distinguishing Int/Bool/Char/Unit.
 static inline int64_t as_int(Value v)  { return (int64_t)v.w >> 1; }
 static inline bool    as_bool(Value v) { return (v.w >> 1) & 1u; } // truthiness, for `if`
-static inline char    as_char(Value v) { return (char)((v.w >> 1) & 0xFFu); }
+static inline uint32_t as_char(Value v) { return (uint32_t)(v.w >> 1); }
 
 // A boxed Float: the word is the OBJ_FLOAT body pointer, which points straight at the
 // stored double (the box body is exactly one double). Read it back by value.
@@ -438,7 +438,7 @@ extern Value builtin_text_fold_right;
 #define unbox_Bool(v) (as_bool(v))
 #define box_Bool(x) VBool(x)
 
-#define CTYPE_Char char
+#define CTYPE_Char uint32_t
 #define unbox_Char(v) (as_char(v))
 #define box_Char(x) VChar(x)
 

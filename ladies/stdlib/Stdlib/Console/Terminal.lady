@@ -12,6 +12,7 @@ use Stdlib.Console.
 
 foreign [ Terminal ] raw_write           :: Text -> Unit
 foreign [ Terminal ] raw_flush           :: Unit -> Unit
+foreign [ Terminal ] raw_delay           :: Int -> Unit
 foreign [ Terminal ] raw_read_byte       :: Int -> Int
 foreign [ Terminal ] raw_read_line       :: Unit -> Result Int Bytes
 foreign [ Terminal ] raw_mode_enter      :: Int -> Int
@@ -677,6 +678,10 @@ in_mode :: ∀α. Terminal_Mode -> Console α -> Console α := λmode action.
 (* ----------------- the IO layer; nothing outside `Terminal` performs a console effect *)
 
 flush :: IO Unit := IO.suspend (λ_. raw_flush ())
+
+delay :: Int -> IO Unit := λmilliseconds.
+  let* _ = flush in
+  IO.suspend (λ_. raw_delay (max 0 milliseconds))
 
 emit :: Text -> IO Unit := λbody. IO.suspend (λ_. raw_write body)
 

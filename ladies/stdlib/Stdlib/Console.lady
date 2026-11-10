@@ -154,9 +154,27 @@ Key ::=
   | With Modifier Key
   | Unknown (List Int)
 
+same_attribute_channel :: Attribute -> Attribute -> Bool := λleft right.
+  deconstruct left, right into
+    Foreground _, Foreground _ -> true
+  | Background _, Background _ -> true
+  | Intensity _, Intensity _ -> true
+  | Italic _, Italic _ -> true
+  | Underline _, Underline _ -> true
+  | Inverse _, Inverse _ -> true
+  | Strike _, Strike _ -> true
+  | otherwise -> false
+
+attribute_channel_present :: Attribute -> List Attribute -> Bool := λwanted attributes.
+  deconstruct attributes into
+    Nil -> false
+  | Cons candidate rest ->
+      same_attribute_channel wanted candidate or attribute_channel_present wanted rest
+
 witness Semigroup Style :=
   { mappend := λ(Make_Style earlier) (Make_Style later).
-      Make_Style (List.append earlier later)
+      let inherited = List.filter (λattribute. not (attribute_channel_present attribute later)) earlier in
+      Make_Style (List.append inherited later)
   }
 
 witness Monoid Style :=
@@ -409,6 +427,10 @@ read_masked_line :: Markup -> Console (Perhaps Text) := λquestion.
 
    A lifted action is opaque -- only `execute` can run it. *)
 lift_io :: ∀α. IO α -> Console α := λaction. lift_free (Lift action)
+
+(* A non-input wait.  Unlike a timed key read it never consumes a pending keystroke. *)
+delay :: Int -> Console Unit := λmilliseconds.
+  lift_io (Terminal.delay milliseconds)
 
 
 (* -------------------------------------------------------- running a program *)
