@@ -16,7 +16,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::render;
 use lukas::{
     ast::{
         ApplyTypeExpr, ArrowTypeExpr, ConstraintExpression, Expr, ProductElement, Segment,
@@ -30,7 +29,7 @@ use lukas::{
     compiler::Located,
     lexer::{BindingOperator, SourceLocation},
     parser::{IdentifierPath, ParseInfo, Parsed},
-    phase, source_map,
+    phase, render, source_map,
     typer::{BaseType, Type, TypeInfo, Types},
 };
 

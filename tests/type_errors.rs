@@ -144,9 +144,7 @@ start := λ_. ()
 
     assert!(diagnostic.contains("Root.lady:8:"), "{diagnostic}");
     assert!(
-        diagnostic.contains(
-            "type `Root.Prelude.Buffer` is confined, but this context requires unconfined"
-        ),
+        diagnostic.contains("type `Buffer` is confined, but this context requires unconfined"),
         "{diagnostic}"
     );
 }
@@ -173,7 +171,7 @@ start := λ_. ()
 
     assert!(diagnostic.contains("Root.lady:8:"), "{diagnostic}");
     assert!(
-        diagnostic.contains("this action captures `Root.Prelude.Buffer`, which is confined"),
+        diagnostic.contains("this action captures `Buffer`, which is confined"),
         "{diagnostic}"
     );
 }
@@ -291,11 +289,11 @@ start := λ_. ()
     );
 
     assert!(
-        diagnostic.contains("this action captures `Root.Workspace`"),
+        diagnostic.contains("this action captures `Workspace`"),
         "{diagnostic}"
     );
     assert!(
-        diagnostic.contains("confined because `scratch` is `Root.Prelude.Buffer`"),
+        diagnostic.contains("confined because `scratch` is `Buffer`"),
         "{diagnostic}"
     );
 }
@@ -324,11 +322,11 @@ start := λ_. ()
     );
 
     assert!(
-        diagnostic.contains("this action captures `Root.Wrapped`"),
+        diagnostic.contains("this action captures `Wrapped`"),
         "{diagnostic}"
     );
     assert!(
-        diagnostic.contains("confined because `Wrap` is `Root.Prelude.Buffer`"),
+        diagnostic.contains("confined because `Wrap` is `Buffer`"),
         "{diagnostic}"
     );
 }
@@ -362,11 +360,11 @@ start := λ_. ()
     );
 
     assert!(
-        diagnostic.contains("type `Root.Workspace` is confined"),
+        diagnostic.contains("type `Workspace` is confined"),
         "{diagnostic}"
     );
     assert!(
-        diagnostic.contains("because `scratch` is `Root.Prelude.Buffer`"),
+        diagnostic.contains("because `scratch` is `Buffer`"),
         "{diagnostic}"
     );
 }
@@ -502,6 +500,41 @@ start := λ_. 0
     accepts("repeated_self_recursive_splice", source);
 }
 
+// What an error says is written the way the program is: `List α`, and not
+// `Root.Stdlib.Data.List.List [ $2732:* ]`.
+
+#[test]
+fn an_error_names_types_as_a_program_does() {
+    let diagnostic = rejects(
+        "readable_types",
+        "use Stdlib.\n\nbroken :: ∀α. List α -> Text := λxs. xs\n\nstart :: Int -> Int := λn. n\n",
+    );
+    assert!(diagnostic.contains("left:  List α"), "{diagnostic}");
+    assert!(diagnostic.contains("right: Text"), "{diagnostic}");
+    assert!(!diagnostic.contains('$'), "{diagnostic}");
+}
+
+#[test]
+fn an_error_names_a_type_variable_the_same_throughout() {
+    let diagnostic = rejects("infinite_type", "start := λf. f f\n");
+    assert!(
+        diagnostic.contains("`α` would have to be `α -> β`"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn a_missing_witness_is_named_as_a_constraint_is_written() {
+    let diagnostic = rejects(
+        "missing_witness",
+        "Foo ::= { Number :: Int }\n\nshow :: Foo -> Text := λfoo. \"`foo`\"\n\nstart :: Int -> Int := λn. n\n",
+    );
+    assert!(
+        diagnostic.contains("no witness found for `Display Foo`"),
+        "{diagnostic}"
+    );
+}
+
 #[test]
 fn a_misspelled_field_is_an_error_even_when_the_number_of_fields_is_right() {
     let diagnostic = rejects(
@@ -509,4 +542,20 @@ fn a_misspelled_field_is_an_error_even_when_the_number_of_fields_is_right() {
         "Pair ::= { X :: Int; Y :: Int }\n\npair :: Pair := { X := 1; Z := 2 }\n\nstart :: Int -> Int := λn. n\n",
     );
     assert!(diagnostic.contains("Root.lady:3:"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("this record is missing `Y`, and is not to have `Z`"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn using_something_with_an_error_in_it_is_not_an_error_of_its_own() {
+    let diagnostic = rejects(
+        "follow_on_errors",
+        "broken :: Int -> Text := λn. n + 1\n\n\
+         caller :: Int -> Text := λn. broken n\n\n\
+         start :: Int -> Text := λn. caller n\n",
+    );
+    assert!(diagnostic.contains("cannot unify"), "{diagnostic}");
+    assert!(!diagnostic.contains("more)"), "{diagnostic}");
 }

@@ -6,7 +6,6 @@
 mod check;
 mod index;
 mod position;
-mod render;
 mod uri;
 mod workspace;
 
@@ -69,6 +68,7 @@ use lukas::{
     ast::namer::QualifiedName,
     lexer::{BindingOperator, Keyword, SourceLocation},
     parser::ParseInfo,
+    render,
     typer::Type,
 };
 use position::{dotted_name_start, name_start, range_at};

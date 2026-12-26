@@ -36,6 +36,7 @@ use crate::{
     lexer::SourceLocation,
     parser::{self, ParseInfo},
     phase::{self, Phase},
+    render,
     source_map::{self, FileId},
 };
 
@@ -873,7 +874,10 @@ impl phase::SymbolTable<Named> {
 
         if !failures.is_empty() && !recover_term_errors {
             return Err(TypeErrors(
-                failures.into_iter().map(|(_, error)| error).collect(),
+                failures
+                    .into_iter()
+                    .filter_map(|(_, error)| error)
+                    .collect(),
             ));
         }
 
@@ -922,7 +926,7 @@ impl phase::SymbolTable<Named> {
             let expr = match elaborated {
                 Ok(expr) => expr,
                 Err(error) if recover_term_errors => {
-                    failures.push((SymbolName::Term(symbol.name.clone()), error));
+                    failures.push((SymbolName::Term(symbol.name.clone()), Some(error)));
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -947,19 +951,25 @@ impl phase::SymbolTable<Named> {
         }
         Ok((
             typed_symbols,
-            TypeErrors(failures.into_iter().map(|(_, error)| error).collect()),
+            TypeErrors(
+                failures
+                    .into_iter()
+                    .filter_map(|(_, error)| error)
+                    .collect(),
+            ),
         ))
     }
 
     /// Type each term in turn, collecting the ones that fail into `failures` rather
     /// than stopping at the first. Each term is typed against the context, not
-    /// against its neighbours' bodies, so one that fails leaves the others typeable.
+    /// against its neighbours' bodies, so one that fails leaves the others typeable --
+    /// except the ones that use it, which fail too, and have nothing to report.
     fn type_terms<'a>(
         &self,
         symbols: &mut HashMap<SymbolName, Symbol<TypeInfo, QualifiedName, Identifier>>,
         evaluation_order: impl Iterator<Item = &'a SymbolName>,
         ctx: &mut TypingContext,
-        failures: &mut Vec<(SymbolName, Located<TypeError>)>,
+        failures: &mut Vec<(SymbolName, Option<Located<TypeError>>)>,
         recovering: bool,
     ) -> Vec<(&TermSymbol<ParseInfo, QualifiedName, Identifier>, Typed)> {
         let mut typed_terms = Vec::default();
@@ -977,7 +987,17 @@ impl phase::SymbolTable<Named> {
                     self.type_term(symbol, ctx, recovering)
                 }) {
                     Ok(typed) => typed_terms.push((symbol, typed)),
-                    Err(failure) => failures.push((name.clone(), failure)),
+                    Err(failure) => {
+                        let is_consequence = matches!(
+                            &*failure.error,
+                            TypeError::UndefinedName {
+                                name: Identifier::Free(missing),
+                            } if failures.iter().any(|(failed, _)| {
+                                matches!(failed, SymbolName::Term(failed) if *failed == **missing)
+                            })
+                        );
+                        failures.push((name.clone(), (!is_consequence).then_some(failure)));
+                    }
                 }
             }
 
@@ -2159,7 +2179,7 @@ fn given_constraints(
             let subst = instantiated
                 .underlying
                 .unified_with(&term.tree.type_info().inferred_type, &ctx.types)
-                .map_err(|e| e.at(ParseInfo::default()))?;
+                .map_err(|e| e.at(*symbol.body.annotation()))?;
             Ok(instantiated.constraints.apply(&subst))
         }
         None => {
@@ -3001,33 +3021,30 @@ where
 
 #[derive(Debug, Error)]
 pub enum TypeError {
-    #[error("cannot unify\n       left:  {lhs}\n       right: {rhs}")]
+    #[error("{}", cannot_unify(lhs, rhs))]
     UnificationImpossible { lhs: Type, rhs: Type },
 
-    #[error("infinite type\ntype variable: {param}\noccurs in: {ty}")]
+    #[error("{}", infinite_type(param, ty))]
     InfiniteType { param: MetaVariable, ty: Type },
 
-    #[error(
-        "bad projection: type `{inferred_base_type}` has no member `{}`",
-        projection.select
-    )]
+    #[error("{}", bad_projection(&projection.select, inferred_base_type))]
     BadProjection {
         projection: phase::Projection<Named>,
         inferred_base_type: Type,
     },
 
-    #[error("Ambiguous base type projecting field {} from {} with choices {}",
-        projection.select, projection.base, display_list(", ", choices))]
+    #[error(
+        "several records have a field `{field}`: {}. Which one is meant has to come from a \
+         type signature",
+        quoted_names(choices)
+    )]
     AmbiguousRecordProjection {
-        projection: phase::Projection<Named>,
-        choices: Vec<Type>,
+        field: parser::Identifier,
+        choices: Vec<QualifiedName>,
     },
 
-    #[error("undefined name {name}\nat: {parse_info}")]
-    UndefinedName {
-        parse_info: ParseInfo,
-        name: Identifier,
-    },
+    #[error("undefined name {name}")]
+    UndefinedName { name: Identifier },
 
     #[error(
         "unguarded recursive binding: `{name}` refers to itself while computing its own \
@@ -3037,11 +3054,13 @@ pub enum TypeError {
     UnguardedValueRecursion { name: namer::QualifiedName },
 
     #[error(
-        "ambiguous constraint on `{name}`: the type variable in `{constraint}` is fixed by \
+        "ambiguous constraint on `{name}`: the type variable in `{}` is fixed by \
          no argument or result -- it appears only in the constraint context, never in the \
-         declared type `{underlying}`. Nothing at a call site can determine it (this would \
+         declared type `{}`. Nothing at a call site can determine it (this would \
          be a functional dependency, which is unsupported). Put the variable in the type: \
-         e.g. take/return a value of that type, so a caller pins it."
+         e.g. take/return a value of that type, so a caller pins it.",
+        render::together([&constraint.constraint_type, underlying])[0],
+        render::together([&constraint.constraint_type, underlying])[1],
     )]
     AmbiguousConstraint {
         name: namer::QualifiedName,
@@ -3051,10 +3070,12 @@ pub enum TypeError {
 
     #[error(
         "ambiguous constraint in `{name}`: nothing determines the type variable in \
-         `{constraint}`. It comes from an expression in the body, and it does not occur \
-         in the declared type `{underlying}`, so neither this binding nor a caller can \
+         `{}`. It comes from an expression in the body, and it does not occur \
+         in the declared type `{}`, so neither this binding nor a caller can \
          fix it. Annotate the expression that introduces it, e.g. give a separate \
-         binding the concrete type: `numbers :: List Int := from [ 3; 1; 2 ]`."
+         binding the concrete type: `numbers :: List Int := from [ 3; 1; 2 ]`.",
+        render::together([&constraint.constraint_type, underlying])[0],
+        render::together([&constraint.constraint_type, underlying])[1],
     )]
     AmbiguousBodyConstraint {
         name: namer::QualifiedName,
@@ -3077,7 +3098,11 @@ pub enum TypeError {
     #[error("unknown type parameter {0} in type expression")]
     UnquantifiedTypeParameter(parser::Identifier),
 
-    #[error("type constructor {constructor} expects {expected} arguments\nwas given: {was:?}")]
+    #[error(
+        "`{}` takes {expected} type argument(s), but is given {}",
+        constructor.member,
+        was.len()
+    )]
     WrongArity {
         constructor: namer::QualifiedName,
         was: Vec<Type>,
@@ -3100,33 +3125,35 @@ pub enum TypeError {
         got: usize,
     },
 
-    #[error("tuple expression {base} does not have element {select}")]
-    TupleOrdinalOutOfBounds {
-        base: ast::Expr<ParseInfo, Identifier>,
-        select: ProductElement,
-    },
+    #[error(
+        "`{}` has no element {ordinal}; the first is 0",
+        render::monotype(tuple)
+    )]
+    TupleOrdinalOutOfBounds { tuple: Type, ordinal: usize },
 
-    #[error("no such field {field} in {record_type}")]
-    BadRecordPatternField {
+    #[error("`{}` has no field `{field}`", render::monotype(record_type))]
+    NoSuchField {
         record_type: Type,
         field: parser::Identifier,
     },
 
-    #[error("pattern `{pattern}` cannot match a value of type `{scrutinee}`")]
-    PatternTypeMismatch {
-        pattern: String,
-        scrutinee: TypeStructure,
-    },
+    #[error(
+        "this pattern cannot match a value of type `{}`",
+        render::monotype(scrutinee)
+    )]
+    PatternTypeMismatch { scrutinee: Type },
 
-    #[error("{clause} is not useful")]
-    UselessMatchClause { clause: phase::MatchClause<Types> },
+    #[error("this clause is never reached: the ones above it already match everything it does")]
+    UselessMatchClause,
 
     #[error("this deconstruction is not exhaustive; unmatched: {}", missing.join(", "))]
     MatchNotExhaustive { missing: Vec<String> },
 
     #[error(
         "the declared signature of `{name}` is more general than its definition\n       \
-         declared: {declared}\n       inferred: {inferred}"
+         declared: {}\n       inferred: {}",
+        render::together([declared, inferred])[0],
+        render::together([declared, inferred])[1]
     )]
     SignatureTooGeneral {
         name: QualifiedName,
@@ -3137,10 +3164,7 @@ pub enum TypeError {
     #[error("Bad specialization: {0}")]
     BadSpecialization(Specialization),
 
-    #[error("expected: {expected}; found: {found}")]
-    ExpectedType { expected: Type, found: Type },
-
-    #[error("{from} is not {expected}")]
+    #[error("{}", disappointed(expected, from))]
     Disappointed { expected: Type, from: namer::Expr },
 
     #[error("undefined constraint signature {0}")]
@@ -3152,15 +3176,16 @@ pub enum TypeError {
     #[error("cyclic type alias: {}", display_list(" expands to ", cycle))]
     CyclicTypeAlias { cycle: Vec<QualifiedName> },
 
-    #[error("expected a monotype of kind *; found kind {kind}")]
+    #[error("this type is still missing an argument: it is of kind `{kind}`, not `*`")]
     ExpectedMonotypeKind { kind: Kind },
 
-    #[error("no witness found for {0}")]
+    #[error("no witness found for `{}`", render::monotype(&_0.constraint_type))]
     NoWitness(Constraint),
 
     #[error(
-        "ambiguous coproduct constructor; {constructor} matches {}.",
-        display_list(", ", candidates)
+        "several types have a constructor `{}`: {}",
+        constructor.member,
+        quoted_names(candidates)
     )]
     AmbiguousCoproduct {
         constructor: QualifiedName,
@@ -3168,21 +3193,25 @@ pub enum TypeError {
     },
 
     #[error(
-        "ambiguous record shape; {shape} matches {}.",
-        display_list(", ", candidates)
+        "several records have the fields {shape}: {}",
+        quoted_names(candidates)
     )]
     AmbiguousRecord {
         shape: RecordShape,
         candidates: Vec<QualifiedName>,
     },
 
-    #[error("kind mismatch: cannot apply type of kind {function} at type of kind {argument}")]
+    #[error("{}", kind_mismatch(function, argument))]
     KindMismatchError { function: Kind, argument: Kind },
 
     #[error("confinement mismatch: cannot unify {lhs} with {rhs}")]
     ConfinementMismatch { lhs: Confinement, rhs: Confinement },
 
-    #[error("type `{ty}` is {actual}{path}, but this context requires {required}")]
+    #[error(
+        "type `{}` is {actual}{}, but this context requires {required}",
+        path.explain(ty)[0],
+        path.explain(ty)[1]
+    )]
     ConfinementRequirement {
         ty: Type,
         actual: Confinement,
@@ -3193,12 +3222,16 @@ pub enum TypeError {
     },
 
     #[error(
-        "this action captures `{ty}`, which is confined{path}, so the action cannot cross a thread boundary"
+        "this action captures `{}`, which is confined{}, so the action cannot cross a thread boundary",
+        path.explain(ty)[0],
+        path.explain(ty)[1]
     )]
     ConfinedCapture { ty: Type, path: ConfinementPath },
 
     #[error(
-        "unification error: kind mismatch: cannot unify {lhs}:{lhs_kind} with {rhs}:{rhs_kind}"
+        "kind mismatch: cannot unify `{}`, of kind `{lhs_kind}`, with `{}`, of kind `{rhs_kind}`",
+        render::together([lhs, rhs])[0],
+        render::together([lhs, rhs])[1]
     )]
     KindMismatch {
         lhs: Type,
@@ -3207,16 +3240,88 @@ pub enum TypeError {
         rhs_kind: Kind,
     },
 
-    // This could be improved!
-    #[error(
-        "record shape mismatch, missing: {} (and superfluous: {}).",
-        display_list(", ", missing),
-        display_list(", ", superfluous)
-    )]
+    #[error("{}", bad_record_literal(missing, superfluous))]
     BadRecordLiteral {
         missing: Vec<parser::Identifier>,
         superfluous: Vec<parser::Identifier>,
     },
+}
+
+fn cannot_unify(lhs: &Type, rhs: &Type) -> String {
+    let [lhs, rhs] = render::together([lhs, rhs]);
+    format!("cannot unify\n       left:  {lhs}\n       right: {rhs}")
+}
+
+fn infinite_type(parameter: &MetaVariable, ty: &Type) -> String {
+    let [parameter, ty] = render::together([&Type::Variable(parameter.clone()), ty]);
+    format!("infinite type: `{parameter}` would have to be `{ty}`, which contains it")
+}
+
+fn bad_projection(select: &ProductElement, base: &Type) -> String {
+    match (select, base) {
+        (ProductElement::Name(field), Type::Variable(..)) => {
+            format!("no record has a field `{field}`")
+        }
+        (ProductElement::Name(field), base) => {
+            format!("`{}` has no field `{field}`", render::monotype(base))
+        }
+        (ProductElement::Ordinal(ordinal), base) => {
+            format!("`{}` has no element {ordinal}", render::monotype(base))
+        }
+    }
+}
+
+fn disappointed(expected: &Type, from: &namer::Expr) -> String {
+    let expected = render::monotype(expected);
+    match from {
+        ast::Expr::RecordUpdate(..) => {
+            format!("`{expected}` is not a record, so it has no fields to update")
+        }
+        ast::Expr::Record(..) => format!("this is a record, but `{expected}` is expected"),
+        ast::Expr::Tuple(..) => format!("this is a tuple, but `{expected}` is expected"),
+        _ => format!("this is not `{expected}`"),
+    }
+}
+
+fn bad_record_literal(
+    missing: &[parser::Identifier],
+    superfluous: &[parser::Identifier],
+) -> String {
+    let quoted = |labels: &[parser::Identifier]| {
+        labels
+            .iter()
+            .map(|label| format!("`{label}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (missing, superfluous) {
+        ([], []) => "this record has a field more than once".to_owned(),
+        (missing, []) => format!("this record is missing {}", quoted(missing)),
+        ([], superfluous) => format!("this record is not to have {}", quoted(superfluous)),
+        (missing, superfluous) => format!(
+            "this record is missing {}, and is not to have {}",
+            quoted(missing),
+            quoted(superfluous)
+        ),
+    }
+}
+
+fn kind_mismatch(function: &Kind, argument: &Kind) -> String {
+    match function {
+        Kind::Star(..) => "kind mismatch: this type is given an argument too many".to_owned(),
+        Kind::Arrow(expected, _) => format!(
+            "kind mismatch: this type takes an argument of kind `{expected}`, but is given one \
+             of kind `{argument}`"
+        ),
+    }
+}
+
+fn quoted_names(names: &[QualifiedName]) -> String {
+    render::names(names)
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Debug)]
@@ -3491,9 +3596,10 @@ impl Constraint {
         expr: &phase::ConstraintExpression<Named>,
         ctx: &TypingContext,
     ) -> Typing<Constraint> {
-        let constructor = ctx.types.lookup(&expr.class).ok_or_else(|| {
-            TypeError::UndefinedSignature(expr.class.clone()).at(ParseInfo::default())
-        })?;
+        let constructor = ctx
+            .types
+            .lookup(&expr.class)
+            .ok_or_else(|| TypeError::UndefinedSignature(expr.class.clone()).at(expr.annotation))?;
         let arguments = expr
             .parameters
             .iter()
@@ -3633,11 +3739,15 @@ impl Kind {
 #[derive(Debug, Clone, Default)]
 pub struct ConfinementPath(Option<(Vec<String>, Type)>);
 
-impl fmt::Display for ConfinementPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl ConfinementPath {
+    /// The confined type, and why it is, to follow it in a sentence.
+    fn explain(&self, ty: &Type) -> [String; 2] {
         match &self.0 {
-            None => Ok(()),
-            Some((path, leaf)) => write!(f, " because `{}` is `{leaf}`", path.join(".")),
+            None => [render::monotype(ty), String::new()],
+            Some((path, leaf)) => {
+                let [ty, leaf] = render::together([ty, leaf]);
+                [ty, format!(" because `{}` is `{leaf}`", path.join("."))]
+            }
         }
     }
 }
@@ -6131,7 +6241,7 @@ impl TypingContext {
             if field.path.is_empty() || conflicts {
                 return Err(TypeError::BadRecordLiteral {
                     missing: Vec::new(),
-                    superfluous: field.path.last().cloned().into_iter().collect(),
+                    superfluous: Vec::new(),
                 }
                 .at(pi));
             }
@@ -6146,16 +6256,16 @@ impl TypingContext {
                     .expand_type_constructor(pi, &current.apply(&substitutions))?
                     .unwrap_or_else(|| TypeStructure::Monotype(current.apply(&substitutions)));
                 let TypeStructure::PolyRecord(record) = structure else {
-                    return Err(TypeError::BadRecordLiteral {
-                        missing: Vec::new(),
-                        superfluous: vec![name.clone()],
+                    return Err(TypeError::NoSuchField {
+                        record_type: current.apply(&substitutions),
+                        field: name.clone(),
                     }
                     .at(pi));
                 };
                 let Some((index, scheme)) = record.field_info(name) else {
-                    return Err(TypeError::BadRecordLiteral {
-                        missing: Vec::new(),
-                        superfluous: vec![name.clone()],
+                    return Err(TypeError::NoSuchField {
+                        record_type: current.apply(&substitutions),
+                        field: name.clone(),
                     }
                     .at(pi));
                 };
@@ -6267,13 +6377,7 @@ impl TypingContext {
                 let inferred_type = self
                     .terms
                     .lookup(name)
-                    .ok_or_else(|| {
-                        TypeError::UndefinedName {
-                            parse_info: *pi,
-                            name: name.clone(),
-                        }
-                        .at(*pi)
-                    })?
+                    .ok_or_else(|| TypeError::UndefinedName { name: name.clone() }.at(*pi))?
                     .instantiate();
 
                 Ok(Typed::computed(
@@ -6487,13 +6591,7 @@ impl TypingContext {
 
             if !space.join(&pattern) {
                 let parse_info = pattern.annotation().parse_info;
-                Err(TypeError::UselessMatchClause {
-                    clause: MatchClause {
-                        pattern,
-                        consequent: consequent.tree.into(),
-                    },
-                }
-                .at(parse_info))?;
+                Err(TypeError::UselessMatchClause.at(parse_info))?;
             } else {
                 typed_match_clauses.push(MatchClause {
                     pattern,
@@ -6586,10 +6684,7 @@ impl TypingContext {
         let mut match_space = MatchSpace::default();
         for clause in &clauses {
             if !match_space.join(&clause.pattern) {
-                Err(TypeError::UselessMatchClause {
-                    clause: clause.clone(),
-                }
-                .at(clause.pattern.annotation().parse_info))?;
+                Err(TypeError::UselessMatchClause.at(clause.pattern.annotation().parse_info))?;
             }
         }
 
@@ -6860,7 +6955,7 @@ impl TypingContext {
                     (pattern.fields).iter().zip(record.fields())
                 {
                     if pattern_field != scrutinee_field {
-                        Err(TypeError::BadRecordPatternField {
+                        Err(TypeError::NoSuchField {
                             record_type: scrutinee.instantiate().underlying,
                             field: pattern_field.clone(),
                         }
@@ -6907,9 +7002,8 @@ impl TypingContext {
                 ))
             }
 
-            (pattern, _) => Err(TypeError::PatternTypeMismatch {
-                pattern: pattern.to_string(),
-                scrutinee: normalized_scrutinee,
+            _ => Err(TypeError::PatternTypeMismatch {
+                scrutinee: normalized_scrutinee.materialize_monotype(),
             }
             .at(pi)),
         }
@@ -7191,11 +7285,11 @@ impl TypingContext {
                         .at(pi))
                     } else {
                         Err(TypeError::AmbiguousRecordProjection {
-                            projection: projection.clone(),
+                            field: field_name.clone(),
                             choices: candidates
                                 .iter()
-                                .map(|tc| tc.structure().map(|s| s.materialize_monotype()))
-                                .collect::<Typing<_>>()?,
+                                .map(|constructor| constructor.definition().name.clone())
+                                .collect(),
                         }
                         .at(pi))
                     }
@@ -7224,8 +7318,8 @@ impl TypingContext {
                         ))
                     } else {
                         Err(TypeError::TupleOrdinalOutOfBounds {
-                            base: (*projection.base).clone(),
-                            select: projection.select.clone(),
+                            tuple: Type::Tuple(tuple.clone()),
+                            ordinal: *ordinal,
                         }
                         .at(pi))?
                     }
@@ -9159,7 +9253,7 @@ mod confinement_kind_tests {
 
         assert_eq!(
             error,
-            "type `Test.Raw_Buffer` is confined, but this context requires unconfined"
+            "type `Raw_Buffer` is confined, but this context requires unconfined"
         );
     }
 }

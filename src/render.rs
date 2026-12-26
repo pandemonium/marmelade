@@ -3,8 +3,8 @@
 //! The compiler's `Display for Type` is a debugging rendering: it qualifies every
 //! name to its module, spells application `F [ A ]`, parenthesises every arrow, and
 //! prints a type variable as its serial number and kind (`$4398:*`). That is the
-//! right thing in a unification trace and the wrong thing in an editor, where the
-//! answer should look like something you could have written:
+//! right thing in a unification trace and the wrong thing in an editor or an error,
+//! where the answer should look like something you could have written:
 //!
 //! ```text
 //!   Root.Prelude.Perhaps [ $4398:* ]                 ->  Perhaps α
@@ -12,25 +12,24 @@
 //!                                                    ->  Location_Id -> Perhaps Site
 //! ```
 //!
-//! Two renderings, for the two things the index holds. `signature` renders a
+//! Two renderings, for the two things there are to show. `signature` renders a
 //! *declared* signature from the type expression as written, which is the only place
 //! the author's own type-parameter names survive -- elaboration turns `∀α.` into a
 //! numbered metavariable and keeps no note of what it was called. `monotype` renders
 //! an *inferred* type, naming whatever variables are left in the order they appear.
-//!
-//! (Error reporting will want this too -- see `notes/error-reporting.md`. It lives
-//! here because the language server is what needs it today.)
+//! `together` does that for several types that are shown side by side, as the two
+//! halves of a type error are.
 
 use std::collections::{HashMap, HashSet};
 
-use lukas::{
+use crate::{
     ast::{
         ApplyTypeExpr, ArrowTypeExpr, Confinement, ConstraintExpression, Kind, TupleTypeExpr,
         TypeExpression, TypeSignature, TypeVariable,
         namer::{FieldSymbol, QualifiedName, TypeDefinition},
     },
     parser::{IdentifierPath, ParseInfo},
-    typer::{MetaVariable, Type},
+    typer::{BaseType, MetaVariable, Type},
 };
 
 pub trait SignatureName {
@@ -328,6 +327,117 @@ pub fn monotype(ty: &Type) -> String {
     rendered
 }
 
+/// Several inferred types that are read together. A variable has the same name in each,
+/// and two types that merely share a name are told apart by where they are declared.
+pub fn together<const N: usize>(types: [&Type; N]) -> [String; N] {
+    let mut mentioned = Vec::new();
+    for ty in types {
+        mention_names(ty, &mut mentioned);
+    }
+    let mut names = Names {
+        qualified: sharing_a_name(&mentioned),
+        ..Names::default()
+    };
+    types.map(|ty| {
+        let mut rendered = String::new();
+        write_type(&mut rendered, ty, TOP, &mut names);
+        rendered
+    })
+}
+
+/// The names of several declarations, qualified only where that is what tells them apart.
+pub fn names(names: &[QualifiedName]) -> Vec<String> {
+    let mentioned = names.iter().map(Mention::Declared).collect::<Vec<_>>();
+    let qualified = sharing_a_name(&mentioned);
+    names
+        .iter()
+        .map(|name| {
+            if qualified.contains(name) {
+                name.to_string()
+            } else {
+                name.short_name().to_owned()
+            }
+        })
+        .collect()
+}
+
+/// What a name in a type stands for.
+#[derive(Clone, Copy, PartialEq)]
+enum Mention<'a> {
+    BuiltIn(&'a BaseType),
+    Declared(&'a QualifiedName),
+}
+
+impl Mention<'_> {
+    fn short_name(&self) -> String {
+        match self {
+            Self::BuiltIn(base) => base.to_string(),
+            Self::Declared(name) => name.short_name().to_owned(),
+        }
+    }
+}
+
+fn mention_names<'a>(ty: &'a Type, mentioned: &mut Vec<Mention<'a>>) {
+    match ty {
+        Type::Variable(..) => {}
+        Type::Base(base) => mentioned.push(Mention::BuiltIn(base)),
+        Type::Constructor(name) => mentioned.push(Mention::Declared(name)),
+        Type::Arrow {
+            domain, codomain, ..
+        } => {
+            mention_names(domain, mentioned);
+            mention_names(codomain, mentioned);
+        }
+        Type::Apply {
+            constructor,
+            argument,
+            ..
+        } => {
+            mention_names(constructor, mentioned);
+            mention_names(argument, mentioned);
+        }
+        Type::Array(element) => mention_names(element, mentioned),
+        Type::Tuple(tuple) => {
+            for element in tuple.elements() {
+                mention_names(element, mentioned);
+            }
+        }
+        Type::Record(record) => {
+            for (_, field) in record.fields() {
+                mention_names(field, mentioned);
+            }
+        }
+        Type::Coproduct(coproduct) => {
+            for argument in coproduct
+                .constructors()
+                .flat_map(|(_, arguments)| arguments)
+            {
+                mention_names(argument, mentioned);
+            }
+        }
+    }
+}
+
+/// The declarations that have their name in common with something else mentioned.
+fn sharing_a_name(mentioned: &[Mention<'_>]) -> HashSet<QualifiedName> {
+    let mut by_name: HashMap<String, Vec<Mention<'_>>> = HashMap::new();
+    for mention in mentioned {
+        let same_name = by_name.entry(mention.short_name()).or_default();
+        if !same_name.contains(mention) {
+            same_name.push(*mention);
+        }
+    }
+    by_name
+        .into_values()
+        .filter(|same_name| same_name.len() > 1)
+        .flatten()
+        .filter_map(|mention| match mention {
+            Mention::BuiltIn(..) => None,
+            Mention::Declared(name) => Some(name.clone()),
+        })
+        .collect()
+}
+
 /// The same, as a *signature*: a type with variables left in it is polymorphic, and
 /// a signature has to say so -- `α -> α` is not something you may write, `∀α. α -> α`
 /// is.
@@ -421,6 +531,10 @@ fn write_type(out: &mut String, ty: &Type, level: u8, names: &mut Names) {
         Type::Variable(variable) => out.push_str(&names.of(variable)),
 
         Type::Base(base) => out.push_str(&base.to_string()),
+
+        Type::Constructor(name) if names.qualified.contains(name) => {
+            out.push_str(&name.to_string());
+        }
 
         Type::Constructor(name) => out.push_str(name.member.as_str()),
 
@@ -589,6 +703,9 @@ struct Names {
     /// The names handed out, in the order they were: what a `∀` binds, in the order
     /// the type mentions them.
     in_order: Vec<String>,
+    /// The types that have to be written with their module, because another one here is
+    /// called the same.
+    qualified: HashSet<QualifiedName>,
 }
 
 const LETTERS: [&str; 8] = ["α", "β", "γ", "δ", "ε", "ζ", "η", "θ"];
@@ -622,7 +739,7 @@ impl Names {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lukas::{
+    use crate::{
         ast::{Confinement, namer::QualifiedName},
         parser::IdentifierPath,
         typer::{BaseType, TupleType},
@@ -649,7 +766,7 @@ mod tests {
     }
 
     fn variable() -> Type {
-        Type::Variable(lukas::typer::MetaVariable::fresh())
+        Type::Variable(crate::typer::MetaVariable::fresh())
     }
 
     #[test]
@@ -705,6 +822,33 @@ mod tests {
         let pair = Type::Tuple(TupleType(vec![Type::Base(BaseType::Int), variable()]));
         assert_eq!(monotype(&pair), "(Int, α)");
         assert_eq!(monotype(&Type::Array(variable().into())), "Array α");
+    }
+
+    #[test]
+    fn types_shown_together_name_the_same_variable_the_same() {
+        let shared = variable();
+        let left = arrow(variable(), shared.clone());
+        assert_eq!(
+            together([&left, &apply(named("List"), shared)]),
+            ["α -> β", "List β"]
+        );
+    }
+
+    #[test]
+    fn types_that_share_a_name_are_told_apart_by_their_module() {
+        let declared_in =
+            |module| Type::Constructor(QualifiedName::new(IdentifierPath::new(module), "Text"));
+        assert_eq!(
+            together([
+                &arrow(declared_in("Mine"), named("List")),
+                &declared_in("Theirs")
+            ]),
+            ["Mine.Text -> List", "Theirs.Text"]
+        );
+        assert_eq!(
+            together([&declared_in("Mine"), &declared_in("Mine")]),
+            ["Text", "Text"]
+        );
     }
 
     #[test]
