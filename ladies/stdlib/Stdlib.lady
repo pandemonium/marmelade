@@ -72,3 +72,35 @@ witness ∀α β γ. Eq α + Eq β + Eq γ |- Eq (α, β, γ) :=
 witness ∀α β δ ε. Eq α + Eq β + Eq δ + Eq ε |- Eq (α, β, δ, ε) :=
   { eq := λ(a, b, c, d) (e, f, g, h). eq a e and eq b f and eq c g and eq d h
   }
+
+Sum ::= ∀α. Sum α
+
+module Sum:
+  get :: ∀α. Sum α -> α := λ(Sum a). a
+
+witness Semigroup (Sum Int) :=
+  { mappend := λ(Sum p) (Sum q). Sum (p + q)
+  }
+
+witness Monoid (Sum Int) :=
+  { mempty := Sum 0
+  }
+
+sum :: ∀t : *->* α. Foldable t + Monoid (Sum α) |- t α -> α :=
+  Sum.get ∘ fold_map Sum
+
+Product ::= ∀α. Product α
+
+module Product:
+  get :: ∀α. Product α -> α := λ(Product a). a
+
+witness Semigroup (Product Int) :=
+  { mappend := λ(Product p) (Product q). Product (p * q)
+  }
+
+witness Monoid (Product Int) :=
+  { mempty := Product 1
+  }
+
+product :: ∀t : *->* α. Foldable t + Monoid (Product α) |- t α -> α :=
+  Product.get ∘ fold_map Product

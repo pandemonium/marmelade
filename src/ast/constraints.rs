@@ -10,8 +10,8 @@ use crate::{
     parser::ParseInfo,
     phase,
     typer::{
-        Constraint, RecordShape, Substitutions, TypeEnvironment, TypeError, TypeStructure, Types,
-        Typing, TypingContext, display_list,
+        Constraint, RecordShape, Substitutions, Type, TypeEnvironment, TypeError, TypeStructure,
+        Types, Typing, TypingContext, display_list,
     },
 };
 
@@ -95,6 +95,42 @@ impl WitnessEnvironment {
     /// order `resolve_witness` supplies its premises (see `premises`).
     pub fn witness_named(&self, name: &QualifiedName) -> Option<&Witness> {
         self.store.values().flatten().find(|w| &w.name == name)
+    }
+
+    /// Whether an instance can discharge `constraint` without fixing any of the
+    /// supplied variables. Callers pass the variables exposed by the enclosing
+    /// term's public type; local evidence variables may still be refined.
+    ///
+    /// A constructor-headed wanted constraint is not necessarily ready for
+    /// instance selection.  `Monoid (Perhaps a)` may be reduced through a
+    /// polymorphic `Monoid a => Monoid (Perhaps a)` witness: unification only
+    /// substitutes the witness's freshly-instantiated variable.  In contrast,
+    /// resolving `Monoid (Sum a)` with the sole concrete witness
+    /// `Monoid (Sum Int)` would substitute `a := Int`.  At an inferred,
+    /// generalisable binding that `a` belongs to the public type, so silently
+    /// fixing it produces a generic scheme backed by monomorphic evidence.
+    pub fn resolves_without_specialising_query(
+        &self,
+        constraint: &Constraint,
+        protected_variables: &HashSet<crate::typer::MetaVariable>,
+        ctx: &TypeEnvironment,
+    ) -> bool {
+        self.store
+            .get(constraint.name())
+            .into_iter()
+            .flatten()
+            .any(|witness| {
+                witness
+                    .head
+                    .constraint_type
+                    .unified_with(&constraint.constraint_type, ctx)
+                    .is_ok_and(|subst| {
+                        protected_variables.iter().all(|variable| {
+                            Type::Variable(variable.clone()).apply(&subst)
+                                == Type::Variable(variable.clone())
+                        })
+                    })
+            })
     }
 
     pub fn dependency_matrix(

@@ -37,6 +37,65 @@ fn rejects(test_name: &str, source: &str) -> String {
 }
 
 #[test]
+fn inferred_constraint_variables_absent_from_the_public_type_are_ambiguous() {
+    let diagnostic = rejects(
+        "inferred_ambiguous_constraint",
+        r#"
+use Stdlib.
+
+start := λ_.
+  let values = from [1; 2; 3] in
+  print_endline "`fold_right (λvalue total. value + total) 0 values`"
+"#,
+    );
+
+    assert!(diagnostic.contains("ambiguous constraint"), "{diagnostic}");
+    assert!(diagnostic.contains("Root.start"), "{diagnostic}");
+}
+
+/// The annotated counterpart. `IO Unit` mentions no type variable, so the list's
+/// element type is fixed by nothing; the body's `Display α` used to become a
+/// dictionary parameter no caller passes, and the program compiled to a
+/// closure that never ran.
+#[test]
+fn body_constraint_variables_absent_from_a_declared_type_are_ambiguous() {
+    let diagnostic = rejects(
+        "declared_ambiguous_body_constraint",
+        r#"
+use Stdlib.
+use Stdlib.Data.
+
+program :: IO Unit :=
+  IO.output (List.text " " (from [ 3; 1; 2 ]))
+
+start :: Int -> Unit := λ_. IO.unsafe_run_IO program
+"#,
+    );
+
+    assert!(diagnostic.contains("ambiguous constraint"), "{diagnostic}");
+    assert!(diagnostic.contains("Root.program"), "{diagnostic}");
+}
+
+/// Fixing the element type in a binding of its own removes the ambiguity.
+#[test]
+fn pinning_the_element_type_resolves_the_body_constraint() {
+    accepts(
+        "declared_pinned_body_constraint",
+        r#"
+use Stdlib.
+use Stdlib.Data.
+
+numbers :: List Int := from [ 3; 1; 2 ]
+
+program :: IO Unit :=
+  IO.output (List.text " " numbers)
+
+start :: Int -> Unit := λ_. IO.unsafe_run_IO program
+"#,
+    );
+}
+
+#[test]
 fn coproduct_pattern_against_function_is_a_located_type_error() {
     let source = r#"
 Box ::= Box Int

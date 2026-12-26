@@ -1,0 +1,42 @@
+(* A constructor-headed constraint containing a generalized variable must remain in
+   the inferred scheme.  Neither concrete Wrap witness may silently fix alpha. *)
+
+List ::= ∀α. Nil | Cons α (List α)
+Wrap ::= ∀α. Wrap α
+
+signature Combine ::= ∀α.
+  { empty :: α
+    combine :: α -> α -> α
+  }
+
+signature Foldable ::= ∀t : *->*.
+  { fold_right :: ∀α z. (α -> z -> z) -> z -> t α -> z
+  }
+
+witness Foldable List :=
+  { fold_right := λf z xs.
+      deconstruct xs into
+        Nil -> z
+      | Cons x rest -> f x (fold_right f z rest)
+  }
+
+witness Combine (Wrap Int) :=
+  { empty := Wrap 0
+    combine := λ(Wrap left) (Wrap right). Wrap (left + right)
+  }
+
+witness Combine (Wrap Text) :=
+  { empty := Wrap ""
+    combine := λ(Wrap left) (Wrap right). Wrap "`left``right`"
+  }
+
+fold_map :: ∀t : *->* α m. Combine m + Foldable t |- (α -> m) -> t α -> m :=
+  λf. fold_right (λx rest. combine (f x) rest) empty
+
+collapse := λxs.
+  let Wrap result = fold_map Wrap xs in result
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline "`collapse (Cons 1 (Cons 2 (Cons 3 Nil)))`"
+  print_endline (collapse (Cons "a" (Cons "b" (Cons "c" Nil))))

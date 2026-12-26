@@ -43,6 +43,26 @@ fn eval_start(test_name: &str, source: &str) -> Result<String, String> {
     .map_err(|e| format!("evaluation failed: {e:?}"))
 }
 
+#[test]
+fn ground_constraints_do_not_add_arguments_to_inferred_values() {
+    let source = r#"
+signature Bump ::= ∀a.
+  { bump :: a -> a }
+
+witness Bump Int :=
+  { bump := λn. n + 1 }
+
+answer := bump 40
+
+start :: Int -> Int := λ_. bump answer
+"#;
+
+    assert_eq!(
+        eval_start("ground_inferred_value", source),
+        Ok("42".to_string())
+    );
+}
+
 /// A conditional / derived instance: `Eq (Box α)` given `Eq α`. Resolving `eq`
 /// on two boxes must select the derived witness and discharge its `Eq α`
 /// premise with `Eq Int`.

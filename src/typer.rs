@@ -1718,11 +1718,71 @@ impl phase::SymbolTable<Named> {
                         .at(pi));
                     }
                 }
+
+                // The same ambiguity, arising in the BODY. A variable-headed
+                // constraint on a type variable the binding's type does not
+                // mention can be discharged neither here (no witness matches a
+                // bare variable) nor by a caller (nothing at a call site names the
+                // variable). `resolve_constraints` would make it a dictionary
+                // parameter that no caller ever passes: `program :: IO Unit` using
+                // `List.sort (from [ 3; 1; 2 ])` compiled to a closure awaiting
+                // `Ord α` and `Display α`, and the program silently did nothing.
+                // Resolving `From (Array Int) (List α)` would pick `α := Int`, but
+                // only because one witness happens to match today -- the same guess
+                // the unannotated path refuses to make.
+                let inferred_variables = inferred.variables();
+                for constraint in expr.constraints.apply(&expr.substitutions).iter() {
+                    if constraint.is_parametric()
+                        && *constraint.name() != memory_layout_class()
+                        && constraint
+                            .variables()
+                            .iter()
+                            .any(|variable| !inferred_variables.contains(variable))
+                    {
+                        return Err(TypeError::AmbiguousBodyConstraint {
+                            name: qualified_name.clone(),
+                            constraint: constraint.clone(),
+                            underlying: declared.underlying.clone(),
+                        }
+                        .at(pi));
+                    }
+                }
             }
             declared
         } else {
-            let inferred_type = &expr.as_constrained_type();
-            inferred_type.generalize(ctx).underlying
+            let mut inferred = expr.as_constrained_type().generalize(ctx).underlying;
+            // Ground constraints are discharged in this body. Keeping them in
+            // the registered scheme also makes callers pass dictionaries that
+            // the elaborated binding has no parameters for.
+            inferred
+                .constraints
+                .without(|constraint| constraint.variables().is_empty());
+            inferred.constraints = remove_inferred_supersignatures(inferred.constraints, ctx);
+
+            // An inferred constraint variable that does not occur in the value's
+            // public type cannot be fixed by any call site. Previously it became a
+            // hidden dictionary parameter absent from the entry point's apparent
+            // type, so native code read ordinary arguments as dictionaries (or
+            // simply returned before performing the program). Instance selection
+            // must not guess a type merely because one witness currently happens to
+            // match; without functional dependencies the program is ambiguous.
+            let type_variables = inferred.underlying.variables();
+            for constraint in inferred.constraints.iter() {
+                if constraint
+                    .variables()
+                    .iter()
+                    .any(|variable| !type_variables.contains(variable))
+                {
+                    return Err(TypeError::AmbiguousConstraint {
+                        name: qualified_name.clone(),
+                        constraint: constraint.clone(),
+                        underlying: inferred.underlying.clone(),
+                    }
+                    .at(*symbol.body.annotation()));
+                }
+            }
+
+            inferred
         };
 
         tracing::trace!(">>> {} :: {}", qualified_name, scheme);
@@ -1879,7 +1939,7 @@ fn witness_record_fields_mut(
 /// The constraints a term *declares* (its signature's `|-` context), instantiated
 /// and reconciled to the body's metavariables so supersignature entailment can
 /// match them against the body's inferred (wanted) constraints. With no
-/// signature, the declared set is exactly the inferred set.
+/// signature, use the inferred context after removing redundant supersignatures.
 fn given_constraints(
     symbol: &TermSymbol<ParseInfo, QualifiedName, Identifier>,
     term: &Typed,
@@ -1896,8 +1956,28 @@ fn given_constraints(
                 .map_err(|e| e.at(ParseInfo::default()))?;
             Ok(instantiated.constraints.apply(&subst))
         }
-        None => Ok(term.constraints.clone()),
+        None => Ok(remove_inferred_supersignatures(
+            term.constraints.apply(&term.substitutions),
+            ctx,
+        )),
     }
+}
+
+fn remove_inferred_supersignatures(
+    mut constraints: ConstraintSet,
+    ctx: &TypingContext,
+) -> ConstraintSet {
+    // Both the registered scheme and body elaboration need the same context.
+    // For example, a lifted traverse method receives one Applicative dictionary
+    // and projects its Functor dictionary from it.
+    let inferred = constraints.clone();
+    constraints.without(|wanted| {
+        !wanted.variables().is_empty()
+            && inferred.iter().any(|given| {
+                given != wanted && super_projection_path(given, wanted, ctx).is_some()
+            })
+    });
+    constraints
 }
 
 #[instrument(skip_all)]
@@ -1998,11 +2078,28 @@ fn resolve_constraints(
 
     // The wanted (inferred) constraints split into variable-headed (`Eq α`, which
     // no instance can match) and instance-resolvable (`Eq Int`, `Eq (List α)`).
+    let protected_variables = tree.type_info().inferred_type.variables();
     let is_wanted_parameter = |constraint: &Constraint| {
+        if *constraint.name() == memory_layout_class() {
+            // Layout evidence is synthesised outside ordinary witness lookup.
+            // Use the same rule as the hidden layout parameters in type_term.
+            return !constraint.variables().is_empty()
+                && memory_layout_requires_parameter(constraint, &ctx.types);
+        }
         constraint.is_parametric()
-            || (*constraint.name() == memory_layout_class()
-                && !constraint.variables().is_empty()
-                && memory_layout_requires_parameter(constraint, &ctx.types))
+            // A constructor-headed constraint can still contain variables owned by
+            // the inferred public type.  It is instance-resolvable only when a
+            // witness matches without specialising those query variables.  Otherwise
+            // it must remain a dictionary parameter until a call site grounds it.
+            || (!constraint
+                .variables()
+                .is_disjoint(&protected_variables)
+                && !witnesses
+                    .resolves_without_specialising_query(
+                        constraint,
+                        &protected_variables,
+                        &ctx.types,
+                    ))
     };
     let (mut wanted_parametric, resolvable) = constraints
         .clone()
@@ -2052,20 +2149,20 @@ fn resolve_constraints(
     // and ordinary constrained functions are unaffected.
     let given_parametric: Vec<Constraint> = given
         .iter()
-        // An explicit layout constraint is an intentional part of the source ABI,
-        // even when element-zero discovery would also be safe for that particular
-        // abstract product. Only inferred implementation-detail layouts use the
-        // narrower `is_wanted_parameter` rule above.
-        .filter(|c| {
-            c.is_parametric() || (*c.name() == memory_layout_class() && !c.variables().is_empty())
-        })
+        // Every non-ground declared constraint is an explicit part of the source
+        // ABI, including constructor-headed constraints such as `Monoid (Sum a)`.
+        .filter(|c| !c.variables().is_empty())
         .cloned()
         .collect();
 
     let mut params: Vec<Constraint> = Vec::new();
     let mut projections: Vec<(Constraint, Constraint, Vec<(usize, Type)>)> = Vec::new();
     for w in &wanted_parametric {
-        if let Some((g, path)) = given_parametric.iter().find_map(|g| {
+        if given_parametric.contains(w) {
+            if !params.contains(w) {
+                params.push(w.clone());
+            }
+        } else if let Some((g, path)) = given_parametric.iter().find_map(|g| {
             (g != w)
                 .then(|| super_projection_path(g, w, ctx).map(|path| (g.clone(), path)))
                 .flatten()
@@ -2751,6 +2848,19 @@ pub enum TypeError {
          e.g. take/return a value of that type, so a caller pins it."
     )]
     AmbiguousConstraint {
+        name: namer::QualifiedName,
+        constraint: Constraint,
+        underlying: Type,
+    },
+
+    #[error(
+        "ambiguous constraint in `{name}`: nothing determines the type variable in \
+         `{constraint}`. It comes from an expression in the body, and it does not occur \
+         in the declared type `{underlying}`, so neither this binding nor a caller can \
+         fix it. Annotate the expression that introduces it, e.g. give a separate \
+         binding the concrete type: `numbers :: List Int := from [ 3; 1; 2 ]`."
+    )]
+    AmbiguousBodyConstraint {
         name: namer::QualifiedName,
         constraint: Constraint,
         underlying: Type,
