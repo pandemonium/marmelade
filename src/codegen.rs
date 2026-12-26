@@ -5598,14 +5598,20 @@ impl lambda_lift::Program {
     /// Splat a boxed sum value into the `width` words of an inline union.
     ///
     /// The tag word, then the ACTIVE variant's fields flattened. A field whose own
-    /// flat width is one word is the boxed node's field as it stands; a wider one is
-    /// itself a flat aggregate, stored boxed, so its words are projected out. Which
+    /// flat width is one word is the boxed node's field as it stands. A wider one is
+    /// stored boxed in the node, and how its words come out depends on what it is:
+    /// an inlined record/tuple is a flat object, so its words are projected out; an
+    /// inlined SUM is a constructor node, so its words are `[tag, its active
+    /// variant's fields]` -- splatted by recursing with its own layout. Which
     /// variant is active is a runtime question, and two variants can put different
     /// fields in the same word, so each word switches on the tag.
     ///
     /// Reading `data_field` straight across -- one word per constructor field -- is
     /// wrong the moment any field is wider than a word: it puts the aggregate's
     /// POINTER where the layout wants its first word, and pads the rest with zeroes.
+    /// Projecting a nested SUM as if it were a product is wrong the same way: `proj`
+    /// reads a constructor node's raw words, which for a nullary static constructor
+    /// run past its end into whatever `.rodata` follows.
     fn sum_splat_leaves(&self, value: &str, layout: &CoproductLayout, width: usize) -> Vec<String> {
         let mut leaves = vec![format!("VInt(data_tag({value}))")];
         for slot in 0..width.saturating_sub(1) {
@@ -5614,12 +5620,16 @@ impl lambda_lift::Program {
                 let mut offset = 0;
                 for (index, &field_width) in fields.iter().enumerate() {
                     if slot < offset + field_width {
+                        let field = format!("data_field({value}, {index})");
                         arms.push((
                             tag,
-                            if field_width == 1 {
-                                format!("data_field({value}, {index})")
-                            } else {
-                                format!("proj(data_field({value}, {index}), {})", slot - offset)
+                            match &layout.variant_sums[tag][index] {
+                                _ if field_width == 1 => field,
+                                Some(inner) => {
+                                    self.sum_splat_leaves(&field, inner, field_width)
+                                        .swap_remove(slot - offset)
+                                }
+                                None => format!("proj({field}, {})", slot - offset),
                             },
                         ));
                         break;
@@ -5640,6 +5650,59 @@ impl lambda_lift::Program {
             });
         }
         leaves
+    }
+
+    /// Copy an inlined sum out of `base[offset..]` into its canonical boxed form:
+    /// one constructor node with ONE field per constructor argument -- what the
+    /// constructor workers build and what `sum_splat_leaves` reads back.
+    ///
+    /// When every variant field is one word, the payload words ARE the fields, so
+    /// `mk_data_inline` copies them across in one go. A wider field is not one word
+    /// of the node: an inlined sum is rebuilt into its own node (recursively), an
+    /// inlined record/tuple into its own flat object. Pasting those words in raw
+    /// would leave the sum's TAG where the node expects a pointer to the sum.
+    fn sum_copy_out(&self, base: &str, offset: usize, layout: &CoproductLayout) -> String {
+        if layout.variant_widths.iter().flatten().all(|&width| width == 1) {
+            format!(
+                "mk_data_inline(proj({base}, {offset}), {}, &as_tuple({base})->elems[{}])",
+                layout.union_width - 1,
+                offset + 1
+            )
+        } else {
+            let id = MATCH_ID.fetch_add(1, Ordering::Relaxed);
+            let arms: Vec<String> = layout
+                .variant_widths
+                .iter()
+                .zip(&layout.variant_sums)
+                .enumerate()
+                .map(|(tag, (widths, sums))| {
+                    let mut word = offset + 1;
+                    let fields: String = widths
+                        .iter()
+                        .zip(sums)
+                        .map(|(&width, sum)| {
+                            let field = match sum {
+                                _ if width == 1 => format!("proj({base}, {word})"),
+                                Some(inner) => self.sum_copy_out(base, word, inner),
+                                None => format!(
+                                    "mk_tuple({width}{})",
+                                    (word..word + width)
+                                        .map(|w| format!(", proj({base}, {w})"))
+                                        .collect::<String>()
+                                ),
+                            };
+                            word += width;
+                            format!(", {field}")
+                        })
+                        .collect();
+                    format!("_ct{id} == {tag} ? mk_data({tag}, {}{fields})", widths.len())
+                })
+                .collect();
+            format!(
+                "({{ int64_t _ct{id} = as_int(proj({base}, {offset})); {} : match_fail(); }})",
+                arms.join(" : ")
+            )
+        }
     }
 
     fn sum_layout(&self, ty: &Type) -> Option<&CoproductLayout> {
@@ -7023,17 +7086,11 @@ impl lambda_lift::Program {
                     let raw = format!("proj({base}, {offset})");
                     self.decode_one_word_niche(&raw, &annotation.type_info.inferred_type)
                         .unwrap_or(raw)
-                } else if self
-                    .sum_layout(&annotation.type_info.inferred_type)
-                    .is_some()
+                } else if let Some(layout) = self.sum_layout(&annotation.type_info.inferred_type)
                 {
                     // copy an inlined sum out to a boxed constructor (tag at `offset`,
-                    // `width-1` payload words follow).
-                    format!(
-                        "mk_data_inline(proj({base}, {offset}), {}, &as_tuple({base})->elems[{}])",
-                        width - 1,
-                        offset + 1
-                    )
+                    // its payload words follow).
+                    self.sum_copy_out(base, offset, layout)
                 } else {
                     // copy the inlined sub-record/tuple out to a fresh flat object
                     let parts: Vec<String> = (0..width)
@@ -7506,16 +7563,8 @@ impl lambda_lift::Program {
                     }
                     return write!(code, "proj({base}, {offset})");
                 }
-                if self
-                    .sum_layout(&annotation.type_info.inferred_type)
-                    .is_some()
-                {
-                    return write!(
-                        code,
-                        "mk_data_inline(proj({base}, {offset}), {}, &as_tuple({base})->elems[{}])",
-                        width - 1,
-                        offset + 1
-                    );
+                if let Some(layout) = self.sum_layout(&annotation.type_info.inferred_type) {
+                    return write!(code, "{}", self.sum_copy_out(&base, offset, layout));
                 }
                 write!(code, "mk_tuple({width}")?;
                 for k in 0..width {

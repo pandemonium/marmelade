@@ -37,6 +37,13 @@ pub struct CoproductLayout {
     pub union_width: usize,
     /// Flattened field widths of each constructor, indexed by tag (its ordinal).
     pub variant_widths: Vec<Vec<usize>>,
+    /// Parallel to `variant_widths`: the layout of each field that is itself an
+    /// INLINED SUM (`Some`), computed in this context. `None` for a one-word field
+    /// and for an inlined product. The width alone cannot tell the two wide cases
+    /// apart, and they move differently: a product's words are its flat object's
+    /// words (`proj`), while a sum's boxed form is a constructor node whose words
+    /// are `[tag, active variant's fields]` and must be splatted/rebuilt.
+    pub variant_sums: Vec<Vec<Option<CoproductLayout>>>,
 }
 
 impl closed::SymbolTable {
@@ -190,15 +197,20 @@ impl closed::SymbolTable {
             }
         }
         let mut variant_widths = Vec::with_capacity(coproduct.constructors.len());
+        let mut variant_sums = Vec::with_capacity(coproduct.constructors.len());
         for constructor in &coproduct.constructors {
             let mut widths = Vec::with_capacity(constructor.signature.len());
+            let mut sums = Vec::with_capacity(constructor.signature.len());
             for field in &constructor.signature {
                 if type_expr_references_path(field, on_path) {
                     return None; // recursion knot -> keep the whole sum boxed
                 }
-                widths.push(self.type_expr_width(field, on_path));
+                let width = self.type_expr_width(field, on_path);
+                sums.push((width > 1).then(|| self.inlined_sum_field(field, on_path)).flatten());
+                widths.push(width);
             }
             variant_widths.push(widths);
+            variant_sums.push(sums);
         }
         let payload = variant_widths
             .iter()
@@ -211,7 +223,35 @@ impl closed::SymbolTable {
             .then_some(CoproductLayout {
                 union_width,
                 variant_widths,
+                variant_sums,
             })
+    }
+
+    /// The layout of a field that `type_expr_width` inlined AS A SUM, or `None` when
+    /// it inlined a record or tuple (or did not inline it). Takes the same branches
+    /// as `type_expr_width` -- the head constructor, peeled through an application
+    /// only when flat sums are on, a record wins over a sum -- so the two cannot
+    /// disagree about which wide fields are sums. Only called for a width > 1.
+    fn inlined_sum_field<A>(
+        &self,
+        field: &TypeExpression<A, QualifiedName>,
+        on_path: &mut Vec<QualifiedName>,
+    ) -> Option<CoproductLayout> {
+        let head = match field {
+            TypeExpression::Constructor(_, name) => Some(name),
+            TypeExpression::Apply(..) => applied_head(field),
+            _ => None,
+        };
+        let name = head
+            .filter(|name| flat_sums_enabled() && !on_path.contains(name))?
+            .clone();
+        on_path.push(name.clone());
+        let layout = match self.record_total_width(&name, on_path) {
+            Some(_) => None,
+            None => self.coproduct_layout(&name, on_path),
+        };
+        on_path.pop();
+        layout
     }
 }
 
