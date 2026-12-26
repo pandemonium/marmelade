@@ -1,0 +1,38 @@
+(* BUG: a witness that has a premise, for a signature whose method has a constraint of *)
+(* its own, panics the compiler.                                                      *)
+(*                                                                                    *)
+(* Expected: one                                                                      *)
+(* Actual:   panic in `discharge_constraints` (src/typer.rs): "no entry found for key" *)
+(*                                                                                    *)
+(* `hash :: ∀h. Hash_Stream h |- α -> State h Unit` has a constraint, and so has the   *)
+(* witness for `Box`. Without the premise it works, as for `Traversable List`; so does *)
+(* a premise on a witness whose methods have no constraint, as in `Eq (Box α)` below.  *)
+(* This is the ordinary way to make any generic type hashable.                         *)
+(*                                                                                    *)
+(* Cause: the method is lifted to a function of its own, which needs the witness's     *)
+(* dictionaries and the method's. The reference to it left in the witness is given     *)
+(* the first and has nowhere to get the second.                                        *)
+(* Fix: let it take the witness's dictionaries first, so that the witness passes those *)
+(* and each caller of the method passes the rest.                                      *)
+use Stdlib.
+use Stdlib.Data.Hash_Table.
+
+Box ::= ∀α. MkBox α
+
+unbox :: ∀α. Box α -> α := λb. deconstruct b into MkBox x -> x
+
+witness ∀α. Eq α |- Eq (Box α) :=
+  { eq := λa b. unbox a = unbox b }
+
+witness ∀α. Hashable α |- Hashable (Box α) :=
+  { hash := λb. hash (unbox b) }
+
+main :: IO Unit :=
+  let* table = Hash_Table.make_default 8 in
+  let* _ = Hash_Table.insert (MkBox 1) "one" table in
+  let* found = Hash_Table.lookup (MkBox 1) table in
+  IO.output (deconstruct found into This x -> x | Nope -> "nope")
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  IO.unsafe_run_IO main

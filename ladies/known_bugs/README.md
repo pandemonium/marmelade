@@ -43,6 +43,7 @@ cargo run -q --bin lukas -- --library ladies/stdlib --source ladies/known_bugs/h
 
 | Folder | Bug | Error |
 |--------|-----|-------|
+| `premised_witness_method` | A witness with a premise, for a signature whose method has its own constraint: `Hashable α \|- Hashable (Box α)`. No generic type can be made hashable this way. | panic `no entry found for key`, `discharge_constraints` in `src/typer.rs` |
 | `div_by_zero` | Integer division by zero aborts the host process instead of a controlled error (only known at run time, so it type-checks). | panic `src/builtin.rs:337` |
 | `hkt_sum_extract` | *(FIXED — now a passing guard; see Fixed below)* | prints `41` |
 | `hkt_sum_ok` | *(companion to `hkt_sum_extract` — the concrete-`f` contrast)* | prints `41` |
