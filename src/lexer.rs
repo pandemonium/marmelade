@@ -113,7 +113,7 @@ impl LexicalAnalyzer {
                 ['/', remains @ ..] => self.emit(1, TokenKind::Slash, remains),
                 ['%', remains @ ..] => self.emit(1, TokenKind::Percent, remains),
 
-                [c, ..] => panic!("{c}"),
+                [c, remains @ ..] => self.emit(1, TokenKind::Invalid(*c), remains),
 
                 [] => {
                     self.emit(0, TokenKind::End, &[]);
@@ -689,6 +689,7 @@ pub enum TokenKind {
     Interpolate(Interpolation),
 
     Layout(Layout),
+    Invalid(char),
     End,
 }
 
@@ -1098,6 +1099,7 @@ impl fmt::Display for TokenKind {
             Self::Literal(literal) => write!(f, "{literal}"),
             Self::Interpolate(prefix) => write!(f, "{prefix}`"),
             Self::Layout(layout) => write!(f, "{layout}"),
+            Self::Invalid(character) => write!(f, "invalid character {character:?}"),
             Self::End => write!(f, "<end of input>"),
         }
     }
