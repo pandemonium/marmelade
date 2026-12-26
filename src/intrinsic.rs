@@ -5,7 +5,10 @@
 //! qualified identity. Optimisation passes consume the attached metadata from
 //! the lowered program; they must not rediscover semantics from mangled C names.
 
-use crate::{ast::namer::QualifiedName, parser::IdentifierPath};
+use crate::{
+    ast::{BUILTIN_MODULE_NAME, TypeExpression, namer::QualifiedName},
+    parser::IdentifierPath,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntrinsicOperation {
@@ -101,6 +104,25 @@ fn module_is(path: &IdentifierPath, expected: &[&str]) -> bool {
             .iter()
             .enumerate()
             .all(|(index, component)| path.element(index) == Some(*component))
+}
+
+/// Whether a foreign function of this type has no way to get at an array: all it takes
+/// are plain values, which neither contain one nor call back into the program.
+pub fn takes_only_plain_values<A>(function: &TypeExpression<A, QualifiedName>) -> bool {
+    match function {
+        TypeExpression::Arrow(_, arrow) => {
+            matches!(arrow.domain.as_ref(), TypeExpression::Constructor(_, name) if is_plain_type(name))
+                && takes_only_plain_values(&arrow.codomain)
+        }
+        _ => true,
+    }
+}
+
+/// `Int` and its like, and the unparameterised types of the Prelude (`Text`, `Raw_Bytes`),
+/// which knows nothing of arrays.
+fn is_plain_type(name: &QualifiedName) -> bool {
+    name.module.head == BUILTIN_MODULE_NAME
+        || (name.module.element(0) == Some("Root") && name.module.element(1) == Some("Prelude"))
 }
 
 fn semantics(

@@ -440,6 +440,13 @@ impl closed::SymbolTable {
             .map(|ext| ext.name.clone())
             .collect();
 
+        let plain_foreign = self
+            .foreign_terms
+            .iter()
+            .filter(|ext| intrinsic::takes_only_plain_values(&ext.type_signature.body))
+            .map(|ext| ext.name.clone())
+            .collect();
+
         // Known-arity table for direct (uncurried) saturated calls. Foreign
         // functions have their arity in the declared type's arrow count; a
         // saturated application of one lowers to a direct `<name>_worker(args)`
@@ -487,6 +494,7 @@ impl closed::SymbolTable {
             functions,
             globals,
             foreign,
+            plain_foreign,
             arities,
             workers,
             chain_workers,
@@ -1038,6 +1046,8 @@ pub struct Program {
     /// by a companion `<Module>.c` (via the `FOREIGN_DECL` macro); codegen emits
     /// the matching `extern` global, its `startup` initialiser, and its GC root.
     pub foreign: Vec<QualifiedName>,
+    /// The foreign functions that cannot get at an array, so cannot write to one.
+    pub plain_foreign: HashSet<QualifiedName>,
     /// Known-arity functions, for direct saturated calls (`<name>_worker(args)`
     /// instead of the curried `apply` chain) -- the foreign functions plus the
     /// top-level user functions that have a `workers` entry.
@@ -1162,6 +1172,7 @@ impl fmt::Display for Program {
             functions,
             globals,
             foreign,
+            plain_foreign: _,
             arities: _,
             workers: _,
             chain_workers: _,

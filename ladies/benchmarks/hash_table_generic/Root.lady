@@ -118,7 +118,8 @@ mutable_cell_case :: IO Unit :=
   let* cell = Mutable_Cell.make one in
   let* first = Mutable_Cell.get cell in
   let* replaced = Mutable_Cell.put two cell in
-  let* modified = Mutable_Cell.modify (λfoo. { Number := foo.Number + 40; Label := foo.Label }) cell in
+  let* modified = Mutable_Cell.get cell in
+  let* _ = Mutable_Cell.modify (λfoo. { Number := foo.Number + 40; Label := foo.Label }) cell in
   let* current = Mutable_Cell.get cell in
   let ok = first.Number = 1 and replaced.Number = 1 and modified.Number = 2 and current.Number = 42 and current.Label = "two" in
     let verdict = if ok then "PASS" else "FAIL" in

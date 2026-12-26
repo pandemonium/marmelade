@@ -1,0 +1,48 @@
+use Stdlib.
+use Stdlib.Data.Array.
+use Stdlib.Data.Cell.
+
+(* What is read from an array stays what it was, whatever is written there afterwards. *)
+
+Foo ::= { Number :: Int; Label :: Text }
+
+show :: Foo -> Text := λfoo. "`foo.Number` `foo.Label`"
+
+arrays :: IO Unit :=
+  let* array = Mutable_Array.generate 2 (λi. { Number := i; Label := "old" }) in
+  let* before = Mutable_Array.get_unchecked array 1 in
+  let* _ = Mutable_Array.set_unchecked array 1 { Number := 42; Label := "new" } in
+  let* after = Mutable_Array.get_unchecked array 1 in
+  IO.output "`before.Number` `before.Label`, `after.Number` `after.Label`"
+
+add_forty :: Foo -> Foo := λfoo. { foo: Number := foo.Number + 40 }
+
+cells :: IO Unit :=
+  let* cell = Mutable_Cell.make { Number := 1; Label := "one" } in
+  let* first = Mutable_Cell.get cell in
+  let* _ = Mutable_Cell.set { Number := 2; Label := "two" } cell in
+  let* second = Mutable_Cell.get cell in
+  let* _ = Mutable_Cell.modify add_forty cell in
+  let* third = Mutable_Cell.get cell in
+  IO.output "`first.Number` `first.Label`, `second.Number` `second.Label`, `third.Number` `third.Label`"
+
+(* written in one branch only, and by a function that is called *)
+overwrite :: Mutable_Cell Foo -> IO Unit := λcell.
+  Mutable_Cell.set { Number := 0; Label := "gone" } cell
+
+look :: Mutable_Cell Foo -> IO Unit := λcell.
+  let* foo = Mutable_Cell.get cell in
+  IO.output "still `show foo`"
+
+sometimes :: Bool -> IO Unit := λwrites.
+  let* cell = Mutable_Cell.make { Number := 5; Label := "five" } in
+  let* kept = Mutable_Cell.get cell in
+  let* _ = if writes then overwrite cell else look cell in
+  IO.output "`kept.Number` `kept.Label`"
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  IO.unsafe_run_IO arrays
+  IO.unsafe_run_IO cells
+  IO.unsafe_run_IO (sometimes (1 = 1))
+  IO.unsafe_run_IO (sometimes (1 = 2))

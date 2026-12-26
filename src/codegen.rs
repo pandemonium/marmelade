@@ -1,7 +1,7 @@
 use fmt::Write;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::{fmt, fs, io, path};
+use std::{cmp, fmt, fs, io, path};
 
 use crate::hash::{HashMap, HashSet};
 
@@ -17,7 +17,7 @@ use crate::{
     closed::{self, CaptureInfo, Closed, Identifier, LexicalLevel},
     intrinsic::{
         AllocationEffect, ControlFlow, IntrinsicOperation, IntrinsicSemantics, IntrinsicType,
-        ResultRepresentation, raw_panic_name,
+        MemoryEffect, ResultRepresentation, raw_panic_name,
     },
     lambda_lift::{
         self, ChainWorker, ClosureInfo, CoproductLayout, LiftedFunction, TopLevelBinding, Worker,
@@ -402,6 +402,9 @@ thread_local! {
     /// compiling their final occurrence among the backedge arguments.
     static TAIL_BACKEDGE_OWNED_LOCALS: RefCell<HashSet<usize>> =
         RefCell::new(HashSet::default());
+    /// Workers that never write to an array. See `never_writing_workers`.
+    static NEVER_WRITING_WORKERS: RefCell<HashSet<QualifiedName>> =
+        RefCell::new(HashSet::default());
     /// Path-linear loop values whose ownership is established at runtime (for
     /// example, an accumulator preserved on one branch and freshly replaced on
     /// another). The map value is a generated C `bool` expression.
@@ -729,6 +732,18 @@ fn expression_name(expr: &Expr) -> Option<&QualifiedName> {
         Expr::InvokeBridge(_, bridge) => Some(&bridge.qualified_name),
         _ => None,
     }
+}
+
+/// A call's function and its arguments, in order.
+fn application_spine(expression: &Expr) -> (&Expr, Vec<&Expr>) {
+    let mut head = strip_ascription(expression);
+    let mut arguments = Vec::new();
+    while let Expr::Apply(_, application) = head {
+        arguments.push(application.argument.as_ref());
+        head = strip_ascription(&application.function);
+    }
+    arguments.reverse();
+    (head, arguments)
 }
 
 fn projection_root_and_selectors(
@@ -3046,6 +3061,173 @@ impl lambda_lift::Program {
         }
     }
 
+    /// The workers that never write to an array, whatever they are passed: the largest
+    /// set whose members only call each other and what is known not to write.
+    fn never_writing_workers(&self) -> HashSet<QualifiedName> {
+        let mut never_writing: HashSet<QualifiedName> = self
+            .workers
+            .iter()
+            .map(|worker| worker.name.clone())
+            .collect();
+        loop {
+            let writing = self
+                .workers
+                .iter()
+                .filter(|worker| {
+                    never_writing.contains(&worker.name)
+                        && self.may_write_array(&worker.body, &never_writing)
+                })
+                .map(|worker| worker.name.clone())
+                .collect::<Vec<_>>();
+            if writing.is_empty() {
+                break;
+            }
+            for name in &writing {
+                never_writing.remove(name);
+            }
+        }
+        never_writing
+    }
+
+    /// Whether evaluating `expression` may write to an array.
+    fn may_write_array(&self, expression: &Expr, never_writing: &HashSet<QualifiedName>) -> bool {
+        match expression {
+            // A closure that is only made does not run.
+            Expr::MakeClosure(..) | Expr::Lambda(..) | Expr::RecursiveLambda(..) => false,
+            Expr::Apply(..) => {
+                let (head, arguments) = application_spine(expression);
+                self.call_may_write_array(head, arguments.len(), never_writing)
+                    || self.may_write_array(head, never_writing)
+                    || arguments
+                        .into_iter()
+                        .any(|argument| self.may_write_array(argument, never_writing))
+            }
+            _ => crate::simplify::children(expression)
+                .into_iter()
+                .any(|child| self.may_write_array(child, never_writing)),
+        }
+    }
+
+    /// Whether a call, with its arguments already evaluated, may write to an array. One
+    /// to something unknown may.
+    fn call_may_write_array(
+        &self,
+        function: &Expr,
+        arguments: usize,
+        never_writing: &HashSet<QualifiedName>,
+    ) -> bool {
+        let Some(name) = expression_name(function) else {
+            return true;
+        };
+        if let Some((_, arity)) = builtin_prim(strip_ascription(function)) {
+            return arguments > arity;
+        }
+        if self.constructor_tags.contains_key(name) {
+            return false;
+        }
+        let Some(&arity) = self.arities.get(name) else {
+            return true;
+        };
+        match arguments.cmp(&arity) {
+            // Nothing runs until the last argument arrives.
+            cmp::Ordering::Less => false,
+            cmp::Ordering::Equal => match self.intrinsic_for_name(name) {
+                Some(semantics) => semantics.memory == MemoryEffect::Write,
+                None => !never_writing.contains(name) && !self.plain_foreign.contains(name),
+            },
+            // What it returns is called in turn.
+            cmp::Ordering::Greater => true,
+        }
+    }
+
+    /// Whether every use of the local at `level` in `expression` comes before anything
+    /// that may write to an array. A local holding an array element can then be read
+    /// from the array where it is used, instead of when it is bound.
+    ///
+    /// `written` is whether a write may have happened on the way to `expression`, and
+    /// afterwards, on the way past it.
+    fn is_used_before_array_writes(
+        &self,
+        expression: &Expr,
+        level: usize,
+        written: &mut bool,
+    ) -> bool {
+        let in_order = |children: Vec<&Expr>, written: &mut bool| {
+            children
+                .into_iter()
+                .all(|child| self.is_used_before_array_writes(child, level, written))
+        };
+        // Only one of them runs.
+        let in_any = |branches: Vec<&Expr>, written: &mut bool| {
+            let before = *written;
+            branches.into_iter().all(|branch| {
+                let mut written_in_branch = before;
+                let is_used_before =
+                    self.is_used_before_array_writes(branch, level, &mut written_in_branch);
+                *written |= written_in_branch;
+                is_used_before
+            })
+        };
+
+        match expression {
+            Expr::Variable(_, Identifier::Local(LexicalLevel(n))) if *n == level => !*written,
+            Expr::MakeClosure(_, closure) => in_order(vec![&closure.environment], written),
+            Expr::If(_, the) => {
+                in_order(vec![&the.predicate], written)
+                    && in_any(vec![&the.consequent, &the.alternate], written)
+            }
+            Expr::Deconstruct(_, the) => {
+                in_order(vec![&the.scrutinee], written)
+                    && in_any(
+                        the.match_clauses
+                            .iter()
+                            .map(|clause| clause.consequent.as_ref())
+                            .collect(),
+                        written,
+                    )
+            }
+            Expr::Apply(..) => {
+                let (head, arguments) = application_spine(expression);
+                let arity = arguments.len();
+                let is_used_before = in_order(vec![head], written) && in_order(arguments, written);
+                *written |= NEVER_WRITING_WORKERS
+                    .with(|workers| self.call_may_write_array(head, arity, &workers.borrow()));
+                is_used_before
+            }
+            // The fields that stay are copied from the base after the others are evaluated.
+            Expr::RecordUpdate(_, update) => {
+                in_order(vec![&update.base], written)
+                    && in_order(
+                        update
+                            .fields
+                            .iter()
+                            .map(|field| field.value.as_ref())
+                            .collect(),
+                        written,
+                    )
+                    && in_order(vec![&update.base], written)
+            }
+            _ => in_order(
+                crate::simplify::children(expression)
+                    .into_iter()
+                    .map(|child| child.as_ref())
+                    .collect(),
+                written,
+            ),
+        }
+    }
+
+    /// Whether evaluating the new values of a record update may write to an array, the
+    /// one the record is in for all we know.
+    fn update_may_write_array(&self, update: &ast::RecordUpdate<CaptureInfo, Identifier>) -> bool {
+        NEVER_WRITING_WORKERS.with(|workers| {
+            update
+                .fields
+                .iter()
+                .any(|field| self.may_write_array(&field.value, &workers.borrow()))
+        })
+    }
+
     /// Functions guaranteed to allocate before returning normally.  The seed is
     /// the small set of foreign primitives whose implementation is part of the
     /// runtime ABI; generated direct workers are then propagated to a fixed point.
@@ -3845,6 +4027,8 @@ impl lambda_lift::Program {
         OWNED_TUPLE_LOCALS.with(|current| current.borrow_mut().clear());
         OWNED_SPINE_LOCALS.with(|current| current.borrow_mut().clear());
         DYNAMIC_OWNED_SPINE_LOCALS.with(|current| current.borrow_mut().clear());
+        let never_writing = self.never_writing_workers();
+        NEVER_WRITING_WORKERS.with(|current| *current.borrow_mut() = never_writing);
         let c_inline_workers = self.c_inline_workers();
         let allocating = self.allocation_summaries();
         writeln!(out, "#include \"runtime.h\"")?;
@@ -5625,10 +5809,9 @@ impl lambda_lift::Program {
                             tag,
                             match &layout.variant_sums[tag][index] {
                                 _ if field_width == 1 => field,
-                                Some(inner) => {
-                                    self.sum_splat_leaves(&field, inner, field_width)
-                                        .swap_remove(slot - offset)
-                                }
+                                Some(inner) => self
+                                    .sum_splat_leaves(&field, inner, field_width)
+                                    .swap_remove(slot - offset),
                                 None => format!("proj({field}, {})", slot - offset),
                             },
                         ));
@@ -5662,7 +5845,12 @@ impl lambda_lift::Program {
     /// inlined record/tuple into its own flat object. Pasting those words in raw
     /// would leave the sum's TAG where the node expects a pointer to the sum.
     fn sum_copy_out(&self, base: &str, offset: usize, layout: &CoproductLayout) -> String {
-        if layout.variant_widths.iter().flatten().all(|&width| width == 1) {
+        if layout
+            .variant_widths
+            .iter()
+            .flatten()
+            .all(|&width| width == 1)
+        {
             format!(
                 "mk_data_inline(proj({base}, {offset}), {}, &as_tuple({base})->elems[{}])",
                 layout.union_width - 1,
@@ -5695,7 +5883,10 @@ impl lambda_lift::Program {
                             format!(", {field}")
                         })
                         .collect();
-                    format!("_ct{id} == {tag} ? mk_data({tag}, {}{fields})", widths.len())
+                    format!(
+                        "_ct{id} == {tag} ? mk_data({tag}, {}{fields})",
+                        widths.len()
+                    )
                 })
                 .collect();
             format!(
@@ -7086,8 +7277,7 @@ impl lambda_lift::Program {
                     let raw = format!("proj({base}, {offset})");
                     self.decode_one_word_niche(&raw, &annotation.type_info.inferred_type)
                         .unwrap_or(raw)
-                } else if let Some(layout) = self.sum_layout(&annotation.type_info.inferred_type)
-                {
+                } else if let Some(layout) = self.sum_layout(&annotation.type_info.inferred_type) {
                     // copy an inlined sum out to a boxed constructor (tag at `offset`,
                     // its payload words follow).
                     self.sum_copy_out(base, offset, layout)
@@ -9315,6 +9505,7 @@ impl lambda_lift::Program {
             Expr::Variable(_, Identifier::Local(LexicalLevel(level))) if *level == updated_level
         );
         (writes_updated
+            && !self.update_may_write_array(update)
             && Self::same_place_operand(read_array, write_array)
             && Self::same_place_operand(read_index, write_index))
         .then_some((update, update_level))
@@ -9352,6 +9543,7 @@ impl lambda_lift::Program {
             Expr::Variable(_, Identifier::Local(LexicalLevel(level))) if level == updated_level
         );
         (writes_updated
+            && !self.update_may_write_array(update)
             && Self::same_place_operand(&place.source_array, write_array)
             && Self::same_place_operand(&place.source_index, write_index))
         .then_some((place, update, update_level, source_level))
@@ -9730,7 +9922,8 @@ impl lambda_lift::Program {
                     },
                 )
             });
-            let supported = self.local_uses_are_flat_array_leaves(body, *level, &element_type);
+            let supported = self.is_used_before_array_writes(body, *level, &mut false)
+                && self.local_uses_are_flat_array_leaves(body, *level, &element_type);
             ARRAY_ELEMENT_PLACES.with(|places| {
                 let mut places = places.borrow_mut();
                 if let Some(previous) = previous {
@@ -10073,8 +10266,8 @@ impl lambda_lift::Program {
                             },
                         )
                     });
-                    let supported =
-                        self.local_uses_are_flat_array_leaves(&the.body, *level, &element_type);
+                    let supported = self.is_used_before_array_writes(&the.body, *level, &mut false)
+                        && self.local_uses_are_flat_array_leaves(&the.body, *level, &element_type);
                     ARRAY_ELEMENT_PLACES.with(|places| {
                         let mut places = places.borrow_mut();
                         if let Some(previous) = previous {
