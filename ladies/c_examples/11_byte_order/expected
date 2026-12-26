@@ -1,0 +1,11 @@
+z vs apple: Greater / Greater
+ab vs abc: Less / Less
+abc vs abd: Less / Less
+abc vs abc: Equal / Equal
+é vs z: Greater / Greater
+é vs €: Less / Less
+😀 vs €: Greater / Greater
+Z vs a: Less / Less
+bytes abc = abc: true
+bytes abc = abd: false
+Zebra app apple fig pear été

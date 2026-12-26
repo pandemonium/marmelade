@@ -195,25 +195,27 @@ module Bytes:
   foreign raw_get_i64_be :: Raw_Bytes -> Int -> Int
   foreign raw_is_valid   :: Bytes -> Bool     (* Bytes erases to its slice, passed to C *)
 
-  (* Compare byte slices. Text needs a Collation. *)
+  (* Lexicographic over the bytes: the first differing byte decides, and when one is a
+     prefix of the other the shorter is Less. On valid UTF-8 this is the same order as
+     comparing the decoded Chars with `Ord Char` (code point) -- lead bytes order by
+     sequence length and payload bits are stored most significant first -- so `Ord Text`
+     gets code-point order without decoding. It is not a collation.
+     A memcmp primitive over the shared prefix would be the faster way to do this. *)
   compare :: Bytes -> Bytes -> Ordering := λlhs rhs.
     let lhs_len = length lhs in
-    (* Replace with raw_memchr or something. *)
+    let rhs_len = length rhs in
+    let shared = if lhs_len < rhs_len then lhs_len else rhs_len in
     let compare_contents = λi.
-      if i < lhs_len then
+      if i < shared then
         let l = get_u8 lhs i in
         let r = get_u8 rhs i in
-
-        if l < r
-        then Less
+        if l < r then Less
         else if l = r then compare_contents (i + 1)
         else Greater
-      else
-        Equal
-    in
-      if lhs_len < length rhs then Less
-      else if lhs_len = length rhs then compare_contents 0
+      else if lhs_len < rhs_len then Less
+      else if lhs_len = rhs_len then Equal
       else Greater
+    in compare_contents 0
 
   (* Reads are genuinely pure -- no IO. *)
   length :: Bytes -> Int := λ(Bytes s). raw_slice_len s
@@ -404,6 +406,7 @@ witness Eq Float := { eq := λp q. prim_eq p q }
 witness Eq Char  := { eq := λp q. prim_eq p q }
 witness Eq Bool  := { eq := λp q. prim_eq p q }
 witness Eq Text  := { eq := λp q. prim_eq p q }
+witness Eq Bytes := { eq := λp q. prim_eq p q }
 witness Eq Unit  := { eq := λp q. prim_eq p q }
 
 (* The equality check goes through `eq` -- the superclass `Eq` witness that `Ord` carries *)
@@ -430,9 +433,13 @@ witness Ord Char :=
       else Greater
   }
 
+witness Ord Bytes :=
+  { compare := Bytes.compare
+  }
+
+(* Code-point order, computed on the UTF-8 bytes -- see `Bytes.compare`. *)
 witness Ord Text :=
-  { compare := λ(MkText lhs) (MkText rhs).
-      Bytes.compare lhs rhs
+  { compare := λ(MkText lhs) (MkText rhs). compare lhs rhs
   }
 
 (* The comparison operators desugar to these. Each deconstructs `compare`'s Ordering; *)

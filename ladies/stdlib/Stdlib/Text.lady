@@ -26,13 +26,6 @@ witness From Text (Perhaps Float) :=
   { from := raw_parse_float
   }
 
-witness Ord Text :=
-  { compare := λlhs rhs.
-      let lhs_bytes = Text.to_bytes lhs in
-      let rhs_bytes = Text.to_bytes rhs in
-      Equal
-  }
-
 foldr :: ∀z. (Char -> z -> z) -> z -> Text -> z :=
   λf z fa. text_fold_right f z fa
 

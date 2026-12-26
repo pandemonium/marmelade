@@ -1,0 +1,41 @@
+(* Ord Bytes is lexicographic over the bytes, and Ord Text goes through it. On valid
+   UTF-8 that is code-point order: the same answer as comparing Char by Char with
+   Ord Char, without decoding. It is not a collation, so "Z" sorts before "a". *)
+use Stdlib.
+use Stdlib.Data.
+
+show_order :: Ordering -> Text := λorder.
+  deconstruct order into
+    Less    -> "Less"
+  | Equal   -> "Equal"
+  | Greater -> "Greater"
+
+(* Both witnesses on the same pair: they must always agree. *)
+compare_both :: Text -> Text -> Text := λlhs rhs.
+  let as_text = compare lhs rhs in
+  let as_bytes = compare (Text.to_bytes lhs) (Text.to_bytes rhs) in
+  "`lhs` vs `rhs`: `show_order as_text` / `show_order as_bytes`"
+
+(* Exercises Eq Bytes, which Ord Bytes requires. *)
+bytes_equal :: Text -> Text -> Text := λlhs rhs.
+  let same = Text.to_bytes lhs = Text.to_bytes rhs in
+  "bytes `lhs` = `rhs`: `same`"
+
+fruit :: List Text := from [ "pear"; "fig"; "apple"; "Zebra"; "été"; "app" ]
+
+program :: IO Unit :=
+  let* _ = IO.output (compare_both "z" "apple") in     (* first byte decides, not length *)
+  let* _ = IO.output (compare_both "ab" "abc") in      (* a proper prefix is Less *)
+  let* _ = IO.output (compare_both "abc" "abd") in
+  let* _ = IO.output (compare_both "abc" "abc") in
+  let* _ = IO.output (compare_both "é" "z") in         (* U+00E9 > U+007A *)
+  let* _ = IO.output (compare_both "é" "€") in         (* 2-byte < 3-byte sequence *)
+  let* _ = IO.output (compare_both "😀" "€") in        (* 4-byte > 3-byte sequence *)
+  let* _ = IO.output (compare_both "Z" "a") in         (* code point, not collation *)
+  let* _ = IO.output (bytes_equal "abc" "abc") in
+  let* _ = IO.output (bytes_equal "abc" "abd") in
+  IO.output (List.text " " (List.sort fruit))
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  IO.unsafe_run_IO program
