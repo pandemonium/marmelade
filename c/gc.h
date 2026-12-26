@@ -388,12 +388,34 @@ static inline Value gc_escape_borrowed(Value value) {
 extern bool marm_gc_alloc_stats;
 extern unsigned long long marm_owned_data_reuses;
 void gc_remember_old_mutation(void *body);
+
+// Filling an object field by field is not one atomic allocation: anything that
+// allocates between `gc_new` and the last store (rebuilding a child, materialising
+// a borrowed value) can run a minor collection, and a minor TENURES every young
+// survivor -- including the half-built object, which the stack keeps alive. A
+// young value stored into it after that is an old->young edge the next minor never
+// sees, so its target is freed while still referenced. Such a store takes the
+// barrier exactly as a mutation does.
+//
+// `gc_fill_field` is for a value built AFTER the object was allocated (it may be
+// younger than the object). `gc_fill_escaped` is for a caller-supplied value: that
+// value is rooted by the caller, so a collection mid-fill traced and tenured it
+// along with the object -- only a borrowed value's fresh heap copy is young.
+static inline void gc_fill_field(void *obj, Value *slot, Value v) {
+  *slot = v;
+  if (__builtin_expect(HEADER(obj)->old == 1, 0)) gc_remember_old_mutation(obj);
+}
+static inline void gc_fill_escaped(void *obj, Value *slot, Value v) {
+  if (__builtin_expect(!is_borrowed(v), 1)) *slot = v;
+  else gc_fill_field(obj, slot, gc_materialize_borrowed(v));
+}
+
 static inline Value reuse_owned_data_fast(Value owned, uint64_t tag, size_t len,
                                           const Value *fields) {
   if (__builtin_expect(marm_gc_alloc_stats, 0)) marm_owned_data_reuses++;
   Data *data = as_data(owned);
   HEADER(data)->ctag = (uint8_t)tag;
-  for (size_t i = 0; i < len; i++) data->fields[i] = gc_escape_borrowed(fields[i]);
+  for (size_t i = 0; i < len; i++) gc_fill_escaped(data, &data->fields[i], fields[i]);
   if (__builtin_expect(HEADER(data)->old == 1, 0)) gc_remember_old_mutation(data);
   return owned;
 }
@@ -420,7 +442,7 @@ static inline void set_owned_data_field_fast(Value owned, size_t index, Value fi
 }
 static inline Value reuse_owned_tuple_fast(Value owned, size_t len, const Value *elements) {
   Tuple *tuple = as_tuple(owned);
-  for (size_t i = 0; i < len; i++) tuple->elems[i] = gc_escape_borrowed(elements[i]);
+  for (size_t i = 0; i < len; i++) gc_fill_escaped(tuple, &tuple->elems[i], elements[i]);
   if (__builtin_expect(HEADER(tuple)->old == 1, 0)) gc_remember_old_mutation(tuple);
   return owned;
 }

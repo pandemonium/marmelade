@@ -235,8 +235,8 @@ static MARM_GC_NONNULL MARM_GC_ALIGNED MARM_GC_SLOW_CC
 void *gc_alloc_slow(size_t total, ObjKind kind);
 static bool is_object_immix(uintptr_t w);
 static void ix_mark_lines(void *body); // mark the lines a live object spans
-static void ix_reset_lines(void);      // clear data-line marks before a collection
-static void ix_reclaim(void);          // free empty lines, keep occupied ones
+static void ix_reset_lines(bool major);// clear data-line marks before a collection
+static void ix_reclaim(bool major);    // free empty lines, keep occupied ones
 static size_t ix_threshold;            // collect once allocation crosses this (Appel: 2x live)
 
 typedef struct IxBlock IxBlock;  // defined with the immix heap, further down
@@ -774,24 +774,20 @@ static bool gc_verify = false;
 static const GcHeader *gc_tracing = NULL;   // the object whose fields are being traced
 static const char *gc_trace_phase = "roots";
 
-static void mark_value(Value v) {
-    // A precise Value: immediates (Int/Bool/Char/Unit) are odd; every even word
-    // is a heap body pointer, save 0 (an uninitialised root). No `is_object`
-    // membership probe here -- this is the hot trace path, and children of live
-    // objects are always valid. (Stage 1b's static-text descriptors will be the
-    // one even non-heap case; they get handled when introduced.)
+static __attribute__((cold, noinline)) void verify_mark_value(Value v) {
+    if (is_object(v.w) || HEADER(as_ptr(v))->old == MARM_ETERNAL) return;
+    fprintf(stderr,
+            "marmelade: traced a child that is not a live object: %p\n"
+            "  phase=%s parent=%p parent_kind=%d parent_body=%u\n",
+            (void *)v.w, gc_trace_phase, (void *)gc_tracing,
+            gc_tracing ? gc_tracing->kind : -1, gc_tracing ? gc_tracing->body : 0);
+    abort();
+}
+
+static inline void mark_value(Value v) {
+    // Immediates and uninitialized slots have no heap object to trace.
     if (!v.w || (v.w & 1)) return;
-    // A static text descriptor lives in .rodata: `is_object` is false for it by
-    // design and `mark_obj` skips it, so it is not corruption.
-    if (__builtin_expect(gc_verify, 0) && !is_object(v.w)
-        && HEADER(as_ptr(v))->old != MARM_ETERNAL) {
-        fprintf(stderr,
-                "marmelade: traced a child that is not a live object: %p\n"
-                "  phase=%s parent=%p parent_kind=%d parent_body=%u\n",
-                (void *)v.w, gc_trace_phase, (void *)gc_tracing,
-                gc_tracing ? gc_tracing->kind : -1, gc_tracing ? gc_tracing->body : 0);
-        abort();
-    }
+    if (__builtin_expect(gc_verify, 0)) verify_mark_value(v);
     mark_obj(as_ptr(v));
 }
 
@@ -803,48 +799,55 @@ static void mark_candidate(uintptr_t w) {
     if (is_object(w)) mark_obj((void *)w);
 }
 
+// Mark every child of `h`, whatever its kind. The one place that knows each kind's
+// layout: the trace loop and the remembered-set scan both go through it, so a kind
+// the barrier records can never be one the minor forgets to trace.
+static void trace_children(GcHeader *h) {
+    switch (h->kind) {
+    case OBJ_TUPLE: {
+        Tuple *t = BODY(h);
+        size_t len = h->body / sizeof(Value); // count recovered from body size
+        for (size_t i = 0; i < len; i++) mark_value(t->elems[i]);
+        break;
+    }
+    case OBJ_CLOSURE: {
+        Closure *c = BODY(h);
+        size_t nfree = (h->body - sizeof(Closure)) / sizeof(Value); // count from body
+        for (size_t i = 0; i < nfree; i++) mark_value(c->caps[i]); // desc is static, not traced
+        break;
+    }
+    case OBJ_DATA: {
+        Data *d = BODY(h);
+        size_t len = (h->body - sizeof(Data)) / sizeof(Value);
+        for (size_t i = 0; i < len; i++) mark_value(d->fields[i]);
+        break;
+    }
+    case OBJ_TEXT:
+    case OBJ_BYTES: // raw bytes, no child Values
+    case OBJ_MMAP:  // region pointer + flags, no child Values
+    case OBJ_FLOAT: // a boxed double, no child Values
+        break;
+    case OBJ_BUFFER: {
+        Buffer *b = BODY(h);
+        mark_obj(b->bytes); // handle -> its bytes body
+        break;
+    }
+    case OBJ_SLICE: {
+        Slice *s = BODY(h);
+        // owner is a live OBJ_BYTES body / OBJ_MMAP handle / another OBJ_SLICE, or
+        // NULL for an inline-owned slice (its bytes live in this object -- no child).
+        if (s->owner) mark_obj(s->owner);
+        break;
+    }
+    }
+}
+
 static void gc_trace(void) {
     gc_trace_phase = "trace";
     while (gc_work_len) {
         GcHeader *h = gc_work[--gc_work_len];
         gc_tracing = h;
-        switch (h->kind) {
-        case OBJ_TUPLE: {
-            Tuple *t = BODY(h);
-            size_t len = h->body / sizeof(Value); // count recovered from body size
-            for (size_t i = 0; i < len; i++) mark_value(t->elems[i]);
-            break;
-        }
-        case OBJ_CLOSURE: {
-            Closure *c = BODY(h);
-            size_t nfree = (h->body - sizeof(Closure)) / sizeof(Value); // count from body
-            for (size_t i = 0; i < nfree; i++) mark_value(c->caps[i]); // desc is static, not traced
-            break;
-        }
-        case OBJ_DATA: {
-            Data *d = BODY(h);
-            size_t len = (h->body - sizeof(Data)) / sizeof(Value);
-            for (size_t i = 0; i < len; i++) mark_value(d->fields[i]);
-            break;
-        }
-        case OBJ_TEXT:
-        case OBJ_BYTES: // raw bytes, no child Values
-        case OBJ_MMAP:  // region pointer + flags, no child Values
-        case OBJ_FLOAT: // a boxed double, no child Values
-            break;
-        case OBJ_BUFFER: {
-            Buffer *b = BODY(h);
-            mark_obj(b->bytes); // handle -> its bytes body
-            break;
-        }
-        case OBJ_SLICE: {
-            Slice *s = BODY(h);
-            // owner is a live OBJ_BYTES body / OBJ_MMAP handle / another OBJ_SLICE, or
-            // NULL for an inline-owned slice (its bytes live in this object -- no child).
-            if (s->owner) mark_obj(s->owner);
-            break;
-        }
-        }
+        trace_children(h);
     }
 }
 
@@ -1021,7 +1024,7 @@ static void gc_run(bool major) {
     else gc_minor_count++;
     gc_major = major;
     double phase_t0 = gc_timing ? now() : 0.0;
-    if (gc_immix) ix_reset_lines(); // clear line marks so the trace rebuilds liveness
+    if (gc_immix) ix_reset_lines(major); // clear line marks so the trace rebuilds liveness
     if (gc_timing) {
         double phase_t1 = now();
         atomic_fetch_add_explicit(&gc_reset_ns,
@@ -1085,20 +1088,14 @@ static void gc_run(bool major) {
     marm_mutex_unlock(&gc_registry_lock);
 
     // Write-barrier roots. A minor skips each old container itself, so trace its
-    // mutable children directly and enqueue any young objects they reference.
+    // children directly and enqueue any young objects they reference. Every kind:
+    // the barrier records OBJ_DATA (owned constructor reuse, in-place field sets),
+    // OBJ_CLOSURE and OBJ_TUPLE (filled across a collection), OBJ_BUFFER (new body).
+    // This once handled only BUFFER and TUPLE, so a tenured Data node reused in
+    // place with a young child lost that child at the next minor.
     gc_merge_remembered();
     if (!major) {
-        for (size_t i = 0; i < gc_rem_len; i++) {
-            void *body = (void *)gc_rem[i];
-            GcHeader *h = HEADER(body);
-            if (h->kind == OBJ_BUFFER) {
-                mark_obj(((Buffer *)body)->bytes);
-            } else if (h->kind == OBJ_TUPLE) {
-                Tuple *t = body;
-                size_t len = h->body / sizeof(Value);
-                for (size_t j = 0; j < len; j++) mark_value(t->elems[j]);
-            }
-        }
+        for (size_t i = 0; i < gc_rem_len; i++) trace_children(HEADER((void *)gc_rem[i]));
     }
 
     gc_trace();
@@ -1115,7 +1112,7 @@ static void gc_run(bool major) {
     sweep_mmaps(major);
 
     if (gc_immix) {
-        ix_reclaim(); // mark-region: free empty lines/keep occupied ones, no per-object free
+        ix_reclaim(major); // mark-region: free empty lines/keep occupied ones, no per-object free
         // Reclaim clears dead object-start bits. Drop their remembered entries
         // before the next collection tries to inspect the container kind.
         gc_prune_remembered();
@@ -1179,7 +1176,15 @@ static void gc_reserve(size_t need) {
                          + (size_t)(self->ix_ptr - self->ix_run);
         // Under stress, collect every time round: the point is to make a rare
         // interleaving certain, so pay any price for frequency.
-        if (gc_stress || allocated + need > ix_threshold) gc_run(false);
+        if (gc_stress || allocated + need > ix_threshold) {
+            if (!gc_generational) {
+                gc_run(true); // MARM_NOGEN: a full trace every time -- the pre-
+                              // generational Immix behaviour, kept as the A/B baseline.
+            } else {
+                gc_run(false); // sticky minor: skip the tenured old generation
+                if (gc_old_bytes > gc_major_at) gc_run(true); // old too big -> sweep it
+            }
+        }
         return;
     }
     if (gc_young_bytes + need > gc_nursery) {
@@ -1213,6 +1218,16 @@ struct IxBlock {
 };
 
 #define IX_GBYTES (IX_LINE / 8u / 8u)      // object-start bytes per line (16 granules = 2)
+
+// A line byte records occupancy AND generation. The allocator and `ix_find_run`
+// only ever test free-vs-occupied, so any nonzero value reads as occupied; the
+// young/old split matters only to `ix_reset_lines` and `ix_reclaim`, which
+// implement sticky-mark-bit generational collection. A minor keeps IX_OLD lines
+// untouched (the long-lived set is traced once, then skipped on every subsequent
+// minor); IX_YOUNG survivors tenure to IX_OLD; dead young lines return to IX_FREE.
+#define IX_FREE  0
+#define IX_YOUNG 1
+#define IX_OLD   2
 
 static IxBlock *ix_blocks = NULL, *ix_tail = NULL; // all blocks, in allocation order
 static IxBlock *ix_recycle = NULL;         // blocks with free lines (rebuilt each collection)
@@ -1383,41 +1398,71 @@ static void ix_mark_lines(void *body) {
     IxBlock *b = (IxBlock *)((uintptr_t)h & IX_MASK);
     uint32_t l0 = (uint32_t)(((uintptr_t)h - (uintptr_t)b) / IX_LINE);
     uint32_t l1 = (uint32_t)(((uintptr_t)body + h->body - 1 - (uintptr_t)b) / IX_LINE);
-    for (uint32_t i = l0; i <= l1; i++) b->line[i] = 1;
+    // A just-marked object is young-occupied this cycle. On a minor only young
+    // objects reach here (mark_obj skips the old generation), so this never
+    // overwrites an IX_OLD line: young objects are bump-allocated into runs of
+    // IX_FREE lines and never span an occupied one.
+    for (uint32_t i = l0; i <= l1; i++) b->line[i] = IX_YOUNG;
 }
 
-// Clear every block's data-line marks so the mark phase rebuilds liveness from
-// scratch (header lines stay occupied). Object marks are already 0 at this point
-// (cleared for survivors by the previous reclaim; 0 at birth for the rest).
-static void ix_reset_lines(void) {
-    for (IxBlock *b = ix_blocks; b; b = b->next)
-        memset(b->line + b->data_line, 0, IX_LINES - b->data_line);
+// Clear data-line marks so the mark phase rebuilds liveness from scratch (header
+// lines stay occupied). Object marks are already 0 at this point (cleared for
+// survivors by the previous reclaim; 0 at birth for the rest).
+//
+// A MAJOR re-traces everything, so every data line is cleared, old included. A
+// MINOR clears only IX_YOUNG lines (this epoch's allocation): IX_OLD lines stay
+// occupied and their objects are never re-traced -- the generational win.
+static void ix_reset_lines(bool major) {
+    for (IxBlock *b = ix_blocks; b; b = b->next) {
+        if (major) {
+            memset(b->line + b->data_line, IX_FREE, IX_LINES - b->data_line);
+        } else {
+            for (uint32_t i = b->data_line; i < IX_LINES; i++)
+                if (b->line[i] == IX_YOUNG) b->line[i] = IX_FREE;
+        }
+    }
 }
 
-// Reclaim after marking: an unmarked (line==0) line is free -- drop its dead
-// objects' start bits so the space can be re-bumped; an occupied line is kept, and
-// the marks of the objects starting in it are cleared for the next cycle. Never
-// touches a dead object's body -- that is the whole win. Large objects sweep via
-// the shared list.
-static void ix_reclaim(void) {
+// Reclaim after marking. Three line states:
+//   IX_OLD   (minor only): a line full of tenured survivors from an earlier cycle.
+//            A minor never re-traced them, so leave the line and its objects alone.
+//   IX_YOUNG: live this cycle (`ix_mark_lines` set it). Keep the line; tenure the
+//            objects that survived (clear mark, set `old`) and promote it to IX_OLD;
+//            DROP any dead object's start bit -- otherwise a conservative stack word
+//            pointing at that retained corpse would pass `is_object` and get traced,
+//            following its now-dangling fields into reclaimed memory. (A major clears
+//            old lines first, so everything live re-marks as IX_YOUNG and funnels
+//            through here: survivors re-tenure, old garbage is freed.)
+//   IX_FREE: unmarked -- free; drop dead objects' start bits so it can be re-bumped.
+// Never touches a dead object's body -- that is the whole win. Large objects sweep
+// via the shared list.
+static void ix_reclaim(bool major) {
     size_t live = 0; // occupied line bytes -- the live set, for the Appel threshold
     ix_recycle = NULL;
     for (IxBlock *b = ix_blocks; b; b = b->next) {
         bool has_free = false;
         for (uint32_t i = b->data_line; i < IX_LINES; i++) {
-            if (b->line[i]) {
+            if (b->line[i] == IX_OLD) {
+                live += IX_LINE; // tenured; a minor skips it entirely. Never IX_OLD on
+                continue;        // a major (reset cleared it), so this is minor-only.
+            }
+            if (b->line[i] == IX_YOUNG) {
                 live += IX_LINE;
-                // A kept line retains any dead objects sharing it (line-granularity
-                // floating garbage). Clear a live object's mark for the next cycle,
-                // but DROP a dead object's start bit: otherwise a conservative stack
-                // word pointing at that retained corpse would pass `is_object` and get
-                // traced, following its now-dangling fields into reclaimed memory.
-                for (uint32_t g = i * 16u; g < i * 16u + 16u; g++)
-                    if ((b->start[g >> 3] >> (g & 7)) & 1) {
-                        GcHeader *h = HEADER((void *)((uintptr_t)b + (uintptr_t)g * 8));
-                        if (h->mark) h->mark = 0;
-                        else b->start[g >> 3] &= (uint8_t) ~(1u << (g & 7));
+                uint8_t *starts = b->start + i * IX_GBYTES;
+                for (uint32_t byte = 0; byte < IX_GBYTES; byte++) {
+                    unsigned bits = starts[byte];
+                    unsigned surviving = bits;
+                    while (bits) {
+                        unsigned bit = __builtin_ctz(bits);
+                        uint32_t offset = i * IX_LINE + (byte * 8 + bit) * 8;
+                        GcHeader *h = HEADER((void *)((uintptr_t)b + offset));
+                        if (h->mark) { h->mark = 0; h->old = 1; } // tenure the survivor
+                        else surviving &= ~(1u << bit);           // drop the dead corpse
+                        bits &= bits - 1;
                     }
+                    starts[byte] = (uint8_t)surviving;
+                }
+                b->line[i] = IX_OLD; // promoted: a future minor skips this line
             } else {
                 has_free = true;
                 memset(b->start + i * IX_GBYTES, 0, IX_GBYTES);
@@ -1428,8 +1473,19 @@ static void ix_reclaim(void) {
     size_t w = 0; // compact live large objects to the front of the array in place
     for (size_t i = 0; i < gc_large_len; i++) {
         GcHeader *h = gc_large[i];
-        if (h->mark) { h->mark = 0; live += sizeof(GcHeader) + h->body; gc_large[w++] = h; }
-        else free_object(h);
+        // A minor never traces the old generation, so an old large object is
+        // UNMARKED here even when live -- keep it unconditionally. (Without this a
+        // large body reachable only through a tenured small handle, whose minor skips
+        // the handle, would be freed while still in use: the utf8_get corpus bug.)
+        if (!major && h->old) { live += sizeof(GcHeader) + h->body; gc_large[w++] = h; continue; }
+        if (h->mark) {
+            h->mark = 0;
+            if (!major) h->old = 1;   // tenure a young survivor, exactly as a line does
+            live += sizeof(GcHeader) + h->body;
+            gc_large[w++] = h;
+        } else {
+            free_object(h);
+        }
     }
     gc_large_len = w;
     // Every mutator is parked here, so walking the registry is safe. Settle each
@@ -1446,6 +1502,17 @@ static void ix_reclaim(void) {
     self->ix_bytes = 0;               // (the fast path no longer updates gc_total_bytes per object)
     size_t floor = gc_threshold_floor();
     ix_threshold = 2 * live > floor ? 2 * live : floor; // grow with the live set
+    // Every surviving line is IX_OLD now, so `live` is the tenured set. A minor that
+    // leaves it too large escalates to a major (checked in gc_reserve); after a major
+    // reclaims old garbage, re-arm the trigger at Appel's 2x, floored. This is the
+    // same adaptive rule the slab collector uses -- and the gate against a
+    // low-survival workload (e.g. the codec): there the old set stays near the floor,
+    // so majors keep firing at nursery cadence and nothing lingers mis-tenured.
+    gc_old_bytes = live;
+    if (major) {
+        size_t twice = 2 * gc_old_bytes;
+        gc_major_at = twice < gc_major_floor ? gc_major_floor : twice;
+    }
     // Every thread restarts bump allocation: the reclaim rebuilt `ix_recycle`, so a
     // run held from the previous epoch may no longer be valid. `ix_run` resets with
     // the cursor -- the in-flight run is measured as `ix_ptr - ix_run`, which would
@@ -1687,7 +1754,7 @@ static Value mk_closure_dva(const ClosureDesc *desc, size_t nfree, va_list ap) {
     c->desc = desc;
     memset(c->caps, 0, nfree * sizeof(Value));
     for (size_t i = 0; i < nfree; i++) {
-        c->caps[i] = gc_escape_borrowed(va_arg(ap, Value));
+        gc_fill_escaped(c, &c->caps[i], va_arg(ap, Value));
     }
     return VObject(c);
 }
@@ -1765,7 +1832,7 @@ Value mk_tuple(size_t len, ...) {
     va_list ap;
     va_start(ap, len);
     for (size_t i = 0; i < len; i++) {
-        t->elems[i] = gc_escape_borrowed(va_arg(ap, Value));
+        gc_fill_escaped(t, &t->elems[i], va_arg(ap, Value));
     }
     va_end(ap);
     return VObject(t);
@@ -1781,7 +1848,7 @@ Value reuse_owned_tuple(Value owned, size_t len, const Value *elements) {
     Tuple *tuple = as_tuple(owned);
     assert(tuple_len(owned) == len);
     for (size_t i = 0; i < len; i++) {
-        tuple->elems[i] = gc_escape_borrowed(elements[i]);
+        gc_fill_escaped(tuple, &tuple->elems[i], elements[i]);
     }
     // A virtual tuple seed may live in a generated caller's stack frame. Its
     // header is eternal so the collector never treats it as a heap allocation;
@@ -1838,7 +1905,7 @@ static Value reuse_owned_data(Value owned, uint64_t tag, size_t len,
     assert(data_len(owned) == len);
     HEADER(data)->ctag = (uint8_t)tag;
     for (size_t i = 0; i < len; i++)
-        data->fields[i] = gc_escape_borrowed(fields[i]);
+        gc_fill_escaped(data, &data->fields[i], fields[i]);
     if (HEADER(data)->old == 1) gc_remember_object(data);
     return owned;
 }
@@ -1968,17 +2035,20 @@ static Value unflatten(const int64_t *shape, size_t *si, const Value *src, size_
 // Pack `v`'s leaves into `dest` in shape order (advancing both cursors). A sum
 // node writes [tag, active variant's leaves, zero-padding to the union payload];
 // the padding keeps the blind even/odd tracer correct (0 is skipped -- DD3).
-static void flatten(Value v, const int64_t *shape, size_t *si, Value *dest, size_t *di) {
+// `dest` lies inside the heap object `owner`; a store that can follow a collection
+// takes its barrier (see `gc_fill_field`).
+static void flatten(Value v, const int64_t *shape, size_t *si, void *owner, Value *dest,
+                    size_t *di) {
     int64_t node = shape[*si];
     if (node == 0) { // leaf: one stored word
         (*si)++;
-        dest[(*di)++] = gc_escape_borrowed(v);
+        gc_fill_escaped(owner, &dest[(*di)++], v);
         return;
     }
     if (node > 0) { // product/record: `v` is a Tuple, flatten its fields in order
         (*si)++;
         Tuple *t = as_tuple(v);
-        for (int64_t i = 0; i < node; i++) flatten(t->elems[i], shape, si, dest, di);
+        for (int64_t i = 0; i < node; i++) flatten(t->elems[i], shape, si, owner, dest, di);
         return;
     }
     if (node == SHAPE_NICHE_SUM) {
@@ -1996,7 +2066,7 @@ static void flatten(Value v, const int64_t *shape, size_t *si, Value *dest, size
             int64_t fields = shape[payload_i++];
             if (tag != payload_tag || data_len(v) != (size_t)fields) match_fail();
             for (int64_t i = 0; i < fields; i++)
-                flatten(data_field(v, (size_t)i), shape, &payload_i, dest, di);
+                flatten(data_field(v, (size_t)i), shape, &payload_i, owner, dest, di);
         }
         *si = end_i;
         return;
@@ -2013,7 +2083,10 @@ static void flatten(Value v, const int64_t *shape, size_t *si, Value *dest, size
             size_t packed_end = packed_i + shape_span(shape, packed_i);
             size_t read_i = source_word;
             Value field = unflatten(shape, &abi_i, record->elems, &read_i);
-            flatten(field, shape, &packed_i, dest, di);
+            flatten(field, shape, &packed_i, owner, dest, di);
+            // `field` was rebuilt just now, so its leaves may be young and are held
+            // only by `owner` once it dies; the next field's rebuild can collect.
+            if (HEADER(owner)->old == 1) gc_remember_old_mutation(owner);
             source_word = read_i;
             cursor = packed_end;
         }
@@ -2029,7 +2102,7 @@ static void flatten(Value v, const int64_t *shape, size_t *si, Value *dest, size
     for (uint64_t k = 0; k < tag; k++) c += shape_span(shape, c);
     int64_t m = shape[c]; // active variant's field count; its field shapes follow
     size_t vi = c + 1, di0 = *di;
-    for (int64_t i = 0; i < m; i++) flatten(data_field(v, i), shape, &vi, dest, di);
+    for (int64_t i = 0; i < m; i++) flatten(data_field(v, i), shape, &vi, owner, dest, di);
     for (size_t p = *di - di0; p < (size_t)pad; p++) dest[(*di)++] = (Value){0}; // zero-pad
     *si = node_i + shape_span(shape, node_i);
 }
@@ -2053,7 +2126,8 @@ static Value unflatten(const int64_t *shape, size_t *si, const Value *src, size_
         Value out = VObject(t);
         for (int64_t i = 0; i < node; i++) {
             Value child = unflatten(shape, si, src, sri);
-            as_tuple(out)->elems[i] = child; // re-read: `out` may have survived a GC
+            // `out` may have been tenured by a GC during the child's rebuild.
+            gc_fill_field(t, &t->elems[i], child);
         }
         return out;
     }
@@ -2103,7 +2177,8 @@ static Value unflatten(const int64_t *shape, size_t *si, const Value *src, size_
             size_t packed_i = abi_i + shape_span(shape, abi_i);
             size_t packed_end = packed_i + shape_span(shape, packed_i);
             Value field = unflatten(shape, &packed_i, src, sri);
-            flatten(field, shape, &abi_i, as_tuple(out)->elems, &destination_word);
+            flatten(field, shape, &abi_i, record, record->elems, &destination_word);
+            if (HEADER(record)->old == 1) gc_remember_old_mutation(record); // as above
             cursor = packed_end;
         }
         *si = node_i + shape_span(shape, node_i);
@@ -2174,7 +2249,7 @@ void flat_array_set(Value arr, size_t i, Value elt) {
     size_t stride = (size_t)as_int(t->elems[1]);
     Value *slot = &t->elems[flat_elem_base(arr) + i * stride];
     size_t si = 0, di = 0;
-    flatten(elt, shape, &si, slot, &di);
+    flatten(elt, shape, &si, t, slot, &di);
     gc_remember_object(t);
 }
 
@@ -2283,7 +2358,7 @@ Value flat_array_grow_with(Value source, size_t new_count, Value fill) {
     if (new_count > old_count) {
         Value *packed_fill = &dst->elems[dst_base + old_count * stride];
         size_t si = 0, di = 0;
-        flatten(fill, shape, &si, packed_fill, &di);
+        flatten(fill, shape, &si, dst, packed_fill, &di);
 
         bool all_zero = true;
         for (size_t word = 0; word < stride; word++)
@@ -2494,7 +2569,7 @@ Value mk_data_inline(Value tag_imm, size_t payload_words, const Value *src) {
     HEADER(d)->ctag = (uint8_t)as_int(tag_imm);
     memset(d->fields, 0, payload_words * sizeof(Value));
     for (size_t i = 0; i < payload_words; i++)
-        d->fields[i] = gc_escape_borrowed(src[i]);
+        gc_fill_escaped(d, &d->fields[i], src[i]);
     return VObject(d);
 }
 
@@ -2506,7 +2581,7 @@ Value mk_data(uint64_t tag, size_t nfields, ...) {
     va_list ap;
     va_start(ap, nfields);
     for (size_t i = 0; i < nfields; i++) {
-        d->fields[i] = gc_escape_borrowed(va_arg(ap, Value));
+        gc_fill_escaped(d, &d->fields[i], va_arg(ap, Value));
     }
     va_end(ap);
     return VObject(d);
@@ -2755,7 +2830,7 @@ Value gc_materialize_borrowed(Value value) {
         Tuple *copy = gc_new(sizeof(Tuple) + len * sizeof(Value), OBJ_TUPLE);
         memset(copy->elems, 0, len * sizeof(Value));
         for (size_t i = 0; i < len; i++)
-            copy->elems[i] = gc_escape_borrowed(source->elems[i]);
+            gc_fill_escaped(copy, &copy->elems[i], source->elems[i]);
         return VObject(copy);
     }
     // Copy the Slice descriptor before allocating. Its owner remains an exact body
