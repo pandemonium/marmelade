@@ -6016,19 +6016,26 @@ impl TypingContext {
                 let mut typed_fields = Vec::with_capacity(record_type.len());
                 let mut expected_types = Vec::with_capacity(record_type.len());
 
-                if record.fields.len() != record_type.len() {
-                    let lhs = record
-                        .fields
-                        .iter()
-                        .map(|(_, l, _)| l)
-                        .collect::<HashSet<_>>();
-                    let rhs = record_type.fields().map(|(l, _)| l).collect::<HashSet<_>>();
-
-                    let missing_bindings = rhs.difference(&lhs);
-                    let extra_bindings = lhs.difference(&rhs);
+                let given = record
+                    .fields
+                    .iter()
+                    .map(|(_, label, _)| label)
+                    .collect::<Vec<_>>();
+                let declared = record_type
+                    .fields()
+                    .map(|(label, _)| label)
+                    .collect::<Vec<_>>();
+                if given != declared {
+                    let except = |labels: &[&parser::Identifier], these: &[&parser::Identifier]| {
+                        labels
+                            .iter()
+                            .filter(|label| !these.contains(label))
+                            .map(|label| (*label).clone())
+                            .collect()
+                    };
                     Err(TypeError::BadRecordLiteral {
-                        missing: missing_bindings.copied().cloned().collect(),
-                        superfluous: extra_bindings.copied().cloned().collect(),
+                        missing: except(&declared, &given),
+                        superfluous: except(&given, &declared),
                     }
                     .at(pi))?;
                 }

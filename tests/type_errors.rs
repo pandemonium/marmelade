@@ -501,3 +501,12 @@ start := λ_. 0
 
     accepts("repeated_self_recursive_splice", source);
 }
+
+#[test]
+fn a_misspelled_field_is_an_error_even_when_the_number_of_fields_is_right() {
+    let diagnostic = rejects(
+        "misspelled_field",
+        "Pair ::= { X :: Int; Y :: Int }\n\npair :: Pair := { X := 1; Z := 2 }\n\nstart :: Int -> Int := λn. n\n",
+    );
+    assert!(diagnostic.contains("Root.lady:3:"), "{diagnostic}");
+}
