@@ -697,6 +697,54 @@ impl<A, TypeId> TypeExpression<A, TypeId> {
         }
     }
 
+    /// Replace type parameters by the types `arguments` gives them, all at once: a
+    /// parameter that occurs inside an argument is left as it is. The result has
+    /// confinement variables of its own, which `fresh` keeps track of.
+    pub fn substitute_parameters(
+        &self,
+        arguments: &crate::hash::HashMap<parser::Identifier, TypeExpression<A, TypeId>>,
+        fresh: &mut BTreeMap<u32, Confinement>,
+    ) -> Self
+    where
+        A: Clone,
+        TypeId: Clone,
+    {
+        match self {
+            Self::Constructor(..) => self.clone(),
+            Self::Parameter(_, name) => arguments.get(name).unwrap_or(self).clone(),
+            Self::Apply(a, the) => Self::Apply(
+                a.clone(),
+                ApplyTypeExpr {
+                    function: the.function.substitute_parameters(arguments, fresh).into(),
+                    argument: the.argument.substitute_parameters(arguments, fresh).into(),
+                    phase: PhantomData,
+                },
+            ),
+            Self::ConfinementAscription(a, body, confinement) => Self::ConfinementAscription(
+                a.clone(),
+                body.substitute_parameters(arguments, fresh).into(),
+                *confinement,
+            ),
+            Self::Arrow(a, the) => Self::Arrow(
+                a.clone(),
+                ArrowTypeExpr {
+                    capture: the.capture.freshen(fresh),
+                    domain: the.domain.substitute_parameters(arguments, fresh).into(),
+                    codomain: the.codomain.substitute_parameters(arguments, fresh).into(),
+                },
+            ),
+            Self::Tuple(a, TupleTypeExpr(elements)) => Self::Tuple(
+                a.clone(),
+                TupleTypeExpr(
+                    elements
+                        .iter()
+                        .map(|element| element.substitute_parameters(arguments, fresh))
+                        .collect(),
+                ),
+            ),
+        }
+    }
+
     fn map_name<F, B>(self, f: &F) -> TypeExpression<A, B>
     where
         F: Fn(TypeId) -> B,

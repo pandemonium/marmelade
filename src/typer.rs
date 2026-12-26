@@ -893,7 +893,13 @@ impl phase::SymbolTable<Named> {
             // constraints (`term.constraints`) are the `wanted` set, discharged
             // against the givens -- including via supersignature projection. With
             // no signature, declared == inferred (current behaviour).
-            let given = given_constraints(symbol, &term, ctx);
+            //
+            // A selector has none: it takes its dictionaries as arguments of its own.
+            let given = if selector_names.contains(&SymbolName::Term(symbol.name.clone())) {
+                Ok(ConstraintSet::default())
+            } else {
+                given_constraints(symbol, &term, ctx)
+            };
 
             // Zonk the wanted constraints through the term's own substitution before
             // discharge. A constraint collected inside a nested recursive lambda can
@@ -910,15 +916,8 @@ impl phase::SymbolTable<Named> {
             // can discover constraints (type and order)
             // So it needs the name!
             let elaborated = given.and_then(|given| {
-                elaborate_term_constraints(
-                    &symbol.name,
-                    &witnesses,
-                    given,
-                    wanted,
-                    term.tree,
-                    ctx,
-                )
-                .map_err(|e| e.at(pi))
+                elaborate_term_constraints(&symbol.name, &witnesses, given, wanted, term.tree, ctx)
+                    .map_err(|e| e.at(pi))
             });
             let expr = match elaborated {
                 Ok(expr) => expr,
@@ -1307,13 +1306,7 @@ impl phase::SymbolTable<Named> {
         }
 
         // Collect the fields to lift (borrow self.symbols immutably first).
-        type NamedExpr = ast::Expr<ParseInfo, Identifier>;
-        let mut lifts: Vec<(
-            QualifiedName,
-            parser::Identifier,
-            QualifiedName,
-            Rc<NamedExpr>,
-        )> = Vec::new();
+        let mut lifts = Vec::new();
         let mut witness_names = self.witnesses.iter().cloned().collect::<Vec<_>>();
         witness_names.sort();
         for witness in witness_names {
@@ -1337,27 +1330,38 @@ impl phase::SymbolTable<Named> {
                         witness.module().clone(),
                         &format!("{}${}", witness.member().as_str(), field_name.as_str()),
                     );
+                    // Standing on its own the body would lose what it was being
+                    // checked against, and with it what `c` is in `hash := λc. c.X`.
+                    // So it is declared, as if it had been written at the top level.
+                    let type_signature = self.witness_method_signature(symbol, field_name, ctx);
+                    let body = match &type_signature {
+                        Some(type_signature) => ast::Expr::Ascription(
+                            *field_body.annotation(),
+                            TypeAscription {
+                                ascribed_tree: field_body.clone(),
+                                type_signature: type_signature.clone().into(),
+                            },
+                        ),
+                        None => field_body.as_ref().clone(),
+                    };
                     lifts.push((
                         witness.clone(),
                         field_name.clone(),
-                        lifted_name,
-                        field_body.clone(),
+                        TermSymbol {
+                            name: lifted_name,
+                            type_signature,
+                            body: body.into(),
+                        },
                     ));
                 }
             }
         }
 
-        for (witness, field_name, lifted_name, field_body) in lifts {
-            let pi = *field_body.annotation();
-
-            self.symbols.insert(
-                SymbolName::Term(lifted_name.clone()),
-                Symbol::Term(TermSymbol {
-                    name: lifted_name.clone(),
-                    type_signature: None,
-                    body: Rc::unwrap_or_clone(field_body),
-                }),
-            );
+        for (witness, field_name, lifted) in lifts {
+            let pi = *lifted.body.annotation();
+            let lifted_name = lifted.name.clone();
+            self.symbols
+                .insert(SymbolName::Term(lifted_name.clone()), Symbol::Term(lifted));
 
             let Some(Symbol::Term(symbol)) =
                 self.symbols.get_mut(&SymbolName::Term(witness.clone()))
@@ -1388,6 +1392,114 @@ impl phase::SymbolTable<Named> {
         }
     }
 
+    /// What a witness's method is declared to be: what its signature says, at the types
+    /// this witness is for. In `witness Hashable Coord`, `hash` is a
+    /// `∀h. Hash_Stream h |- Coord -> State h Unit`. It can count on whatever the
+    /// witness itself requires, too.
+    fn witness_method_signature(
+        &self,
+        witness: &TermSymbol<ParseInfo, QualifiedName, Identifier>,
+        method: &parser::Identifier,
+        ctx: &TypingContext,
+    ) -> Option<phase::TypeSignature<Named>> {
+        // The confinement variables are its own, too: shared with the declaration, they
+        // would tie every witness's method, and every use of the signature, together.
+        let mut fresh = BTreeMap::new();
+        let nothing = HashMap::default();
+
+        let instance = witness.type_signature.as_ref()?;
+        let mut head = &instance.body;
+        let mut arguments = Vec::new();
+        while let TypeExpression::Apply(_, the) = head {
+            arguments.push(the.argument.substitute_parameters(&nothing, &mut fresh));
+            head = &the.function;
+        }
+        arguments.reverse();
+
+        let TypeExpression::Constructor(_, class) = head else {
+            return None;
+        };
+        let symbol = &ctx.types.lookup(class)?.definition().defining_symbol;
+        let TypeDefinition::Signature(signature) = &symbol.definition else {
+            return None;
+        };
+        let declared = &signature
+            .vtable
+            .fields
+            .iter()
+            .find(|field| field.name == *method)?
+            .type_signature;
+
+        // The method's own type parameters stand beside the witness's, which may well
+        // be called the same. No source name ends in `$`.
+        let own = declared
+            .universal_quantifiers
+            .iter()
+            .map(|parameter| ast::TypeVariable {
+                name: parser::Identifier::from_str(&format!("{}$", parameter.name)),
+                kind: parameter.kind.freshen_confinement_variables(&mut fresh),
+            })
+            .collect::<Vec<_>>();
+        let pi = *declared.body.annotation();
+        let substitution = symbol
+            .type_parameters()
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .zip(arguments)
+            .chain(
+                declared
+                    .universal_quantifiers
+                    .iter()
+                    .zip(&own)
+                    .map(|(declared, own)| {
+                        (
+                            declared.name.clone(),
+                            TypeExpression::Parameter(pi, own.name.clone()),
+                        )
+                    }),
+            )
+            .collect();
+
+        let constraints = instance
+            .constraints
+            .iter()
+            .map(|constraint| (constraint, &nothing))
+            .chain(
+                declared
+                    .constraints
+                    .iter()
+                    .map(|constraint| (constraint, &substitution)),
+            )
+            .map(|(constraint, substitution)| ConstraintExpression {
+                annotation: constraint.annotation,
+                class: constraint.class.clone(),
+                parameters: constraint
+                    .parameters
+                    .iter()
+                    .map(|parameter| parameter.substitute_parameters(substitution, &mut fresh))
+                    .collect(),
+            })
+            .collect();
+        let universal_quantifiers = instance
+            .universal_quantifiers
+            .iter()
+            .map(|parameter| ast::TypeVariable {
+                name: parameter.name.clone(),
+                kind: parameter.kind.freshen_confinement_variables(&mut fresh),
+            })
+            .chain(own)
+            .collect();
+
+        Some(ast::TypeSignature {
+            universal_quantifiers,
+            constraints,
+            body: declared
+                .body
+                .substitute_parameters(&substitution, &mut fresh),
+            phase: PhantomData,
+        })
+    }
+
     fn elaborate_signature_type_constructors(&self, ctx: &mut TypingContext) -> Typing<()> {
         for signature in &self.signatures {
             let mut type_constructor = ctx
@@ -1409,6 +1521,12 @@ impl phase::SymbolTable<Named> {
                     let mut c = signature_constraint.clone();
                     c.annotation = pi;
 
+                    // A method takes its dictionaries sorted by class, however its
+                    // signature lists them: so do the selector and the witnesses.
+                    field
+                        .type_signature
+                        .constraints
+                        .sort_by(|a, b| a.class.cmp(&b.class));
                     field.type_signature.desugar_constraints();
                 }
 
@@ -1476,7 +1594,6 @@ impl phase::SymbolTable<Named> {
                 {
                     let method_arity = field.type_signature.body.arrow_arity();
                     tracing::trace!("{} {method_arity}", field.name);
-                    let method_dictionary_count = field.type_signature.constraints.len();
 
                     let name = QualifiedName::new(
                         type_constructor.defining_context().clone(),
@@ -1507,8 +1624,9 @@ impl phase::SymbolTable<Named> {
                     };
 
                     // Project the signature method from the signature dictionary, then
-                    // apply the method's own dictionaries (in method order) and finally
-                    // the value arguments (which follow all dictionaries).
+                    // apply the method's own dictionaries (in the same sorted order,
+                    // which is how the witness's method takes them) and finally the
+                    // value arguments (which follow all dictionaries).
                     let mut spine = ast::Expr::Project(
                         pi,
                         Projection {
@@ -1516,15 +1634,17 @@ impl phase::SymbolTable<Named> {
                             select: ProductElement::Name(field.name.clone()),
                         },
                     );
-                    for j in 0..method_dictionary_count {
-                        spine = ast::Expr::Apply(
-                            pi,
-                            Apply {
-                                function: spine.into(),
-                                argument: ast::Expr::Variable(pi, Identifier::Bound(slot(Some(j))))
-                                    .into(),
-                            },
-                        );
+                    for (index, (origin, _)) in constraints.iter().enumerate() {
+                        if origin.is_some() {
+                            spine = ast::Expr::Apply(
+                                pi,
+                                Apply {
+                                    function: spine.into(),
+                                    argument: ast::Expr::Variable(pi, Identifier::Bound(1 + index))
+                                        .into(),
+                                },
+                            );
+                        }
                     }
                     let total_params = num_constraints + method_arity;
                     for arg in (num_constraints + 1)..=total_params {
@@ -2042,10 +2162,13 @@ fn given_constraints(
                 .map_err(|e| e.at(ParseInfo::default()))?;
             Ok(instantiated.constraints.apply(&subst))
         }
-        None => Ok(remove_inferred_supersignatures(
-            term.constraints.apply(&term.substitutions),
-            ctx,
-        )),
+        None => {
+            // As in the registered scheme, where a ground constraint is no concern of
+            // the caller's: the body discharges it.
+            let mut inferred = term.constraints.apply(&term.substitutions);
+            inferred.without(|constraint| constraint.variables().is_empty());
+            Ok(remove_inferred_supersignatures(inferred, ctx))
+        }
     }
 }
 
@@ -2059,9 +2182,9 @@ fn remove_inferred_supersignatures(
     let inferred = constraints.clone();
     constraints.without(|wanted| {
         !wanted.variables().is_empty()
-            && inferred.iter().any(|given| {
-                given != wanted && super_projection_path(given, wanted, ctx).is_some()
-            })
+            && inferred
+                .iter()
+                .any(|given| given != wanted && super_projection_path(given, wanted, ctx).is_some())
     });
     constraints
 }
@@ -2166,6 +2289,11 @@ fn resolve_constraints(
     // no instance can match) and instance-resolvable (`Eq Int`, `Eq (List α)`).
     let protected_variables = tree.type_info().inferred_type.variables();
     let is_wanted_parameter = |constraint: &Constraint| {
+        // Given is given: its dictionary arrives as a parameter, and resolving it
+        // here as well would want its premises, which nobody passes.
+        if given.iter().any(|given| given == constraint) {
+            return true;
+        }
         if *constraint.name() == memory_layout_class() {
             // Layout evidence is synthesised outside ordinary witness lookup.
             // Use the same rule as the hidden layout parameters in type_term.
@@ -2225,30 +2353,18 @@ fn resolve_constraints(
         }
     }
 
-    // Parameters are driven by the *wanted* (inferred) constraints -- a term only
-    // needs a dictionary parameter for a class its body actually uses. The given
-    // (declared) constraints only redirect a wanted: if a *proper supersignature*
-    // of a given covers the wanted, the given becomes the parameter and the wanted
-    // is projected out of it (`Ord α` given covers a wanted `Eq α`). Otherwise the
-    // wanted is its own parameter -- exactly the pre-supersignature behaviour, so
-    // selectors (whose dictionary is an explicit argument, no inferred constraint)
-    // and ordinary constrained functions are unaffected.
-    let given_parametric: Vec<Constraint> = given
-        .iter()
-        // Every non-ground declared constraint is an explicit part of the source
-        // ABI, including constructor-headed constraints such as `Monoid (Sum a)`.
-        .filter(|c| !c.variables().is_empty())
-        .cloned()
-        .collect();
-
+    // The *wanted* (inferred) constraints need evidence, and the given (declared)
+    // ones provide it: if a *proper supersignature* of a given covers the wanted, the
+    // wanted is projected out of that given's parameter (`Ord α` given covers a
+    // wanted `Eq α`). A wanted no given covers is a parameter of its own.
     let mut params: Vec<Constraint> = Vec::new();
     let mut projections: Vec<(Constraint, Constraint, Vec<(usize, Type)>)> = Vec::new();
     for w in &wanted_parametric {
-        if given_parametric.contains(w) {
+        if given.iter().any(|g| g == w) {
             if !params.contains(w) {
                 params.push(w.clone());
             }
-        } else if let Some((g, path)) = given_parametric.iter().find_map(|g| {
+        } else if let Some((g, path)) = given.iter().find_map(|g| {
             (g != w)
                 .then(|| super_projection_path(g, w, ctx).map(|path| (g.clone(), path)))
                 .flatten()
@@ -2262,18 +2378,12 @@ fn resolve_constraints(
         }
     }
 
-    // An explicitly declared applied Memory_Layout constraint is also part of the
-    // function's public dictionary ABI when the body does not inspect the dictionary
-    // itself. Direct packed reads/writes consume its information later, after layout
-    // specialization, so wanted-only parameter selection would omit the binder while
-    // callers (following the registered source scheme) still supply it. Keep these
-    // declared layout parameters even when they are operationally implicit here.
-    for declared in &given_parametric {
-        if *declared.name() == memory_layout_class()
-            && !declared.variables().is_empty()
-            && !params.contains(declared)
-        {
-            params.push(declared.clone());
+    // Callers follow the registered scheme and supply a dictionary for every
+    // declared constraint, whether or not the body has any use for it. One it does
+    // not use still needs its slot, or every later argument arrives one place early.
+    for declared in given.into_iter() {
+        if !params.contains(&declared) {
+            params.push(declared);
         }
     }
 
@@ -3955,21 +4065,13 @@ impl Type {
                     codomain: rhs_codom,
                 },
             ) => {
-                let captures = lhs_capture
-                    .unify(rhs_capture)
-                    .map(Substitutions::with_confinements)
-                    .ok_or_else(|| TypeError::ConfinementMismatch {
-                        lhs: lhs_capture.clone(),
-                        rhs: rhs_capture.clone(),
-                    })?;
-                let domain = lhs_dom
-                    .apply(&captures)
-                    .unified_with(&rhs_dom.apply(&captures), ctx)?;
-                let substitutions = captures.compose(&domain);
+                let domain = lhs_dom.unified_with(rhs_dom, ctx)?;
                 let codomain = lhs_codom
-                    .apply(&substitutions)
-                    .unified_with(&rhs_codom.apply(&substitutions), ctx)?;
-                Ok(substitutions.compose(&codomain))
+                    .apply(&domain)
+                    .unified_with(&rhs_codom.apply(&domain), ctx)?;
+                let substitutions = domain.compose(&codomain);
+                let captures = unified_captures(lhs_capture, rhs_capture, &substitutions)?;
+                Ok(substitutions.compose(&captures))
             }
 
             (Self::Tuple(lhs), Self::Tuple(rhs)) if lhs.arity() == rhs.arity() => {
@@ -4011,24 +4113,16 @@ impl Type {
                     capture: rhs_capture,
                 },
             ) => {
-                let captures = match (lhs_capture, rhs_capture) {
-                    (Some(lhs), Some(rhs)) => lhs
-                        .unify(rhs)
-                        .map(Substitutions::with_confinements)
-                        .ok_or_else(|| TypeError::ConfinementMismatch {
-                            lhs: lhs.clone(),
-                            rhs: rhs.clone(),
-                        })?,
-                    _ => Substitutions::default(),
-                };
-                let constructor = lhs_con
-                    .apply(&captures)
-                    .unified_with(&rhs_con.apply(&captures), ctx)?;
-                let constructor = captures.compose(&constructor);
+                let constructor = lhs_con.unified_with(rhs_con, ctx)?;
                 let argument = lhs_arg
                     .apply(&constructor)
                     .unified_with(&rhs_arg.apply(&constructor), ctx)?;
-                Ok(constructor.compose(&argument))
+                let substitutions = constructor.compose(&argument);
+                let captures = match (lhs_capture, rhs_capture) {
+                    (Some(lhs), Some(rhs)) => unified_captures(lhs, rhs, &substitutions)?,
+                    _ => Substitutions::default(),
+                };
+                Ok(substitutions.compose(&captures))
             }
 
             (lhs, rhs) => {
@@ -4042,6 +4136,22 @@ impl Type {
             }
         }
     }
+}
+
+/// What a type captures can depend on its type parameters: `Hash_Table α β -> …` is
+/// confined if `α` or `β` is. An equation between such a join and a fixed confinement
+/// has no single solution until those are known, so captures are compared last, after
+/// everything `solved` learned from the rest of the type.
+fn unified_captures(
+    lhs: &Confinement,
+    rhs: &Confinement,
+    solved: &Substitutions,
+) -> Result<Substitutions, TypeError> {
+    let lhs = lhs.apply(&solved.confinements);
+    let rhs = rhs.apply(&solved.confinements);
+    lhs.unify(&rhs)
+        .map(Substitutions::with_confinements)
+        .ok_or(TypeError::ConfinementMismatch { lhs, rhs })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

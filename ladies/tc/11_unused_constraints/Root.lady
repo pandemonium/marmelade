@@ -1,0 +1,44 @@
+use Stdlib.
+
+(* A caller passes a dictionary for every constraint a function declares. One the    *)
+(* function has no use for still takes its place, or those after it are mistaken for *)
+(* each other.                                                                       *)
+
+unused :: ∀α. Eq α |- α -> Text := λ_. "unused"
+
+first_unused :: ∀α β. Eq α + Semigroup β |- α -> β -> β -> β := λ_ x y.
+  mappend x y
+
+same_class :: ∀α β. Display α + Display β |- α -> β -> Text := λa b. "`b` first"
+
+recursive :: ∀α β. Display α + Display β + Ord α |- Int -> α -> β -> Text := λn a b.
+  if n = 0 then "end `b`" else recursive (n - 1) a b
+
+calling :: ∀α. Display α + Eq α |- α -> Text := λa. same_class a 7
+
+(* on no type variable, so nothing a caller could choose *)
+ground :: Eq Int |- Int -> Text := λn. "ground `n`"
+
+(* not a function, but it takes a dictionary *)
+nothing :: ∀α. Monoid α |- List α := List.empty
+
+texts :: List Text := nothing
+
+(* without a signature, and with constraints that are not on a bare variable *)
+lists := λx y. mappend (Cons x List.empty) (Cons y List.empty)
+
+maybes := λx y. mappend (This x) (This y)
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline (unused 5)
+  print_endline (first_unused 1 "left " "right")
+  print_endline (same_class "x" 42)
+  print_endline (recursive 3 "x" 42)
+  print_endline (calling "hello")
+  print_endline (ground 5)
+  print_endline "`List.length texts`"
+  print_endline "`List.length (lists 1 2)` `List.length (lists "a" "b")`"
+  deconstruct maybes "a" "b" into
+    This both -> print_endline both
+  | Nope      -> print_endline "nope"

@@ -1,0 +1,44 @@
+use Stdlib.
+use Stdlib.Data.Hash_Table.
+
+(* Methods with constraints of their own, which a witness's implementation takes as *)
+(* dictionaries. They are written here in the opposite of the order they are passed *)
+(* in, and `only` does not use both.                                                *)
+
+signature Pairing ::= ∀f : * -> *.
+  { join :: ∀α. Semigroup α + Display α |- f α -> Text
+    only :: ∀α. Semigroup α + Display α |- f α -> α
+  }
+
+Pair ::= ∀α. { Left :: α; Right :: α }
+
+witness Pairing Pair :=
+  { join := λp. "`mappend p.Left p.Right`"
+    only := λp. mappend p.Left p.Right }
+
+(* `X` is a field of several records: which one comes from the witness's own type. *)
+Coord ::= { X :: Int; Y :: Int }
+Corner ::= { X :: Int; Y :: Int; Radius :: Int }
+
+witness Eq Coord :=
+  { eq := λa b. a.X = b.X and a.Y = b.Y }
+
+witness Hashable Coord :=
+  { hash := λc.
+      let* _ = write_int c.X in
+      write_int c.Y
+  }
+
+lookups :: IO Unit :=
+  let* table = Hash_Table.make_default 8 in
+  let* _ = Hash_Table.insert { X := 1; Y := 2 } "one two" table in
+  let* found = Hash_Table.lookup { X := 1; Y := 2 } table in
+  let* missing = Hash_Table.lookup { X := 2; Y := 1 } table in
+  let show = λvalue. deconstruct value into This text -> text | Nope -> "nope" in
+  IO.output "`show found`, `show missing`"
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline (join { Left := "ab"; Right := "cd" })
+  print_endline (only { Left := "ef"; Right := "gh" })
+  IO.unsafe_run_IO lookups
