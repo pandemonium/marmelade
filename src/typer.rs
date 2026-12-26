@@ -78,6 +78,40 @@ pub type SymbolTable = namer::SymbolTable<TypeInfo, QualifiedName, Identifier>;
 type UntypedExpr = phase::Expr<Named>;
 pub type Expr = phase::Expr<Types>;
 
+pub struct EditorElaboration {
+    pub symbols: SymbolTable,
+    /// Only a complete check replaces the last successful snapshot.
+    pub reusable: Option<Elaborated>,
+    pub errors: TypeErrors,
+}
+
+fn with_dependents(
+    dependencies: &DependencyMatrix<SymbolName>,
+    names: impl IntoIterator<Item = SymbolName>,
+) -> HashSet<SymbolName> {
+    let mut affected = names.into_iter().collect::<HashSet<_>>();
+    if affected.is_empty() {
+        return affected;
+    }
+
+    let mut dependents: HashMap<&SymbolName, Vec<&SymbolName>> = HashMap::default();
+    for (name, reads) in dependencies.edges() {
+        for read in reads {
+            dependents.entry(read).or_default().push(name);
+        }
+    }
+
+    let mut frontier = affected.iter().cloned().collect::<Vec<_>>();
+    while let Some(name) = frontier.pop() {
+        for dependent in dependents.get(&name).into_iter().flatten() {
+            if affected.insert((*dependent).clone()) {
+                frontier.push((*dependent).clone());
+            }
+        }
+    }
+    affected
+}
+
 pub fn display_list<A>(sep: &str, xs: &[A]) -> String
 where
     A: fmt::Display,
@@ -413,9 +447,26 @@ impl phase::SymbolTable<Named> {
     /// nothing; an editor passes the last check's result and carries everything the
     /// programmer did not touch, which after a keystroke is nearly all of it.
     pub fn elaborate_compilation_unit_reusing(
-        mut self,
+        self,
         warm: &Elaborated,
     ) -> Elaborating<(phase::SymbolTable<Types>, Elaborated)> {
+        let EditorElaboration {
+            symbols,
+            reusable,
+            errors,
+        } = self.elaborate_reusing(warm, false)?;
+        reusable.map(|reusable| (symbols, reusable)).ok_or(errors)
+    }
+
+    pub fn elaborate_for_editor(self, warm: &Elaborated) -> Elaborating<EditorElaboration> {
+        self.elaborate_reusing(warm, true)
+    }
+
+    fn elaborate_reusing(
+        mut self,
+        warm: &Elaborated,
+        recover_term_errors: bool,
+    ) -> Elaborating<EditorElaboration> {
         crate::profile::time("type checker: check signature cycles", || {
             self.check_supersignature_acyclicity()
         })?;
@@ -451,11 +502,12 @@ impl phase::SymbolTable<Named> {
         }
 
         // This runs the term typer core
-        let symbols = crate::profile::time("type checker: elaborate terms", || {
+        let (symbols, errors) = crate::profile::time("type checker: elaborate terms", || {
             self.elaborate_terms(
                 &selectors_names.iter().collect::<Vec<_>>(),
                 &mut ctx,
                 carried.symbols,
+                recover_term_errors,
             )
         })?;
 
@@ -483,13 +535,19 @@ impl phase::SymbolTable<Named> {
         // Everything, so the next check can pick from all of it. Which parts are
         // still true is a question for that check, and it has the digests to
         // answer it with.
-        let reusable_next = crate::profile::time("type checker: snapshot", || Elaborated {
-            terms: ctx.free_terms().clone(),
-            symbols: elaborated.symbols.clone(),
-            digests,
+        let reusable = crate::profile::time("type checker: snapshot", || {
+            errors.0.is_empty().then(|| Elaborated {
+                terms: ctx.free_terms().clone(),
+                symbols: elaborated.symbols.clone(),
+                digests,
+            })
         });
 
-        Ok((elaborated, reusable_next))
+        Ok(EditorElaboration {
+            symbols: elaborated,
+            reusable,
+            errors,
+        })
     }
 
     /// A digest of the source text every declaration was written as.
@@ -589,23 +647,7 @@ impl phase::SymbolTable<Named> {
         }
 
         // Whatever changed, plus everything that reads it, however far away.
-        let dependencies = self.dependency_matrix();
-        let mut dependents: HashMap<&SymbolName, Vec<&SymbolName>> = HashMap::default();
-        for (name, reads) in dependencies.edges() {
-            for read in reads {
-                dependents.entry(read).or_default().push(name);
-            }
-        }
-
-        let mut stale = changed.into_iter().cloned().collect::<HashSet<_>>();
-        let mut frontier = stale.iter().cloned().collect::<Vec<_>>();
-        while let Some(name) = frontier.pop() {
-            for dependent in dependents.get(&name).into_iter().flatten() {
-                if stale.insert((*dependent).clone()) {
-                    frontier.push((*dependent).clone());
-                }
-            }
-        }
+        let stale = with_dependents(&self.dependency_matrix(), changed.into_iter().cloned());
 
         // A module holding a stale declaration also holds whatever the compiler
         // synthesised from it -- a signature's selectors, a witness's dictionary --
@@ -775,7 +817,11 @@ impl phase::SymbolTable<Named> {
         // Already elaborated by a previous run and still valid: `type_terms` skips
         // these (their types are in `ctx`), and they go straight into the result.
         carried: HashMap<SymbolName, Symbol<TypeInfo, QualifiedName, Identifier>>,
-    ) -> Elaborating<HashMap<SymbolName, Symbol<TypeInfo, QualifiedName, Identifier>>> {
+        recover_term_errors: bool,
+    ) -> Elaborating<(
+        HashMap<SymbolName, Symbol<TypeInfo, QualifiedName, Identifier>>,
+        TypeErrors,
+    )> {
         let mut typed_symbols = carried;
         typed_symbols.reserve(self.symbols.len());
 
@@ -786,7 +832,7 @@ impl phase::SymbolTable<Named> {
         })
         .map_err(|e| e.at(ParseInfo::default()))?;
 
-        let mut deps = crate::profile::time("type checker: term deps", || {
+        let deps = crate::profile::time("type checker: term deps", || {
             let mut deps = self.dependency_matrix();
             deps.merge(witness_deps.map(SymbolName::Term));
             deps
@@ -807,6 +853,7 @@ impl phase::SymbolTable<Named> {
                     .filter(|t| !selector_names.contains(t)),
                 ctx,
                 &mut failures,
+                recover_term_errors,
             )
         });
 
@@ -820,13 +867,14 @@ impl phase::SymbolTable<Named> {
                 selector_names.iter().copied(),
                 ctx,
                 &mut failures,
+                recover_term_errors,
             )
         });
 
-        // Everything that could be typed has been. Discharging constraints over a
-        // table with holes in it says nothing true, so stop here and report.
-        if !failures.is_empty() {
-            return Err(TypeErrors(failures));
+        if !failures.is_empty() && !recover_term_errors {
+            return Err(TypeErrors(
+                failures.into_iter().map(|(_, error)| error).collect(),
+            ));
         }
 
         for (term_symbol, typed) in &typed_selectors {
@@ -845,7 +893,7 @@ impl phase::SymbolTable<Named> {
             // constraints (`term.constraints`) are the `wanted` set, discharged
             // against the givens -- including via supersignature projection. With
             // no signature, declared == inferred (current behaviour).
-            let given = given_constraints(symbol, &term, ctx)?;
+            let given = given_constraints(symbol, &term, ctx);
 
             // Zonk the wanted constraints through the term's own substitution before
             // discharge. A constraint collected inside a nested recursive lambda can
@@ -861,9 +909,25 @@ impl phase::SymbolTable<Named> {
             // this has to bind every term in TypingContext so that later elaborations
             // can discover constraints (type and order)
             // So it needs the name!
-            let expr =
-                elaborate_term_constraints(&symbol.name, &witnesses, given, wanted, term.tree, ctx)
-                    .map_err(|e| e.at(pi))?;
+            let elaborated = given.and_then(|given| {
+                elaborate_term_constraints(
+                    &symbol.name,
+                    &witnesses,
+                    given,
+                    wanted,
+                    term.tree,
+                    ctx,
+                )
+                .map_err(|e| e.at(pi))
+            });
+            let expr = match elaborated {
+                Ok(expr) => expr,
+                Err(error) if recover_term_errors => {
+                    failures.push((SymbolName::Term(symbol.name.clone()), error));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
 
             tracing::trace!("insert {} := {}", symbol.name, expr);
             typed_symbols.insert(
@@ -876,7 +940,16 @@ impl phase::SymbolTable<Named> {
             );
         }
 
-        Ok(typed_symbols)
+        if !failures.is_empty() {
+            // A term can acquire a scheme before constraint resolution fails.
+            // Omit its callers even if they inferred successfully from that scheme.
+            let affected = with_dependents(&deps, failures.iter().map(|(name, _)| name.clone()));
+            typed_symbols.retain(|name, _| !affected.contains(name));
+        }
+        Ok((
+            typed_symbols,
+            TypeErrors(failures.into_iter().map(|(_, error)| error).collect()),
+        ))
     }
 
     /// Type each term in turn, collecting the ones that fail into `failures` rather
@@ -887,7 +960,8 @@ impl phase::SymbolTable<Named> {
         symbols: &mut HashMap<SymbolName, Symbol<TypeInfo, QualifiedName, Identifier>>,
         evaluation_order: impl Iterator<Item = &'a SymbolName>,
         ctx: &mut TypingContext,
-        failures: &mut Vec<Located<TypeError>>,
+        failures: &mut Vec<(SymbolName, Located<TypeError>)>,
+        recovering: bool,
     ) -> Vec<(&TermSymbol<ParseInfo, QualifiedName, Identifier>, Typed)> {
         let mut typed_terms = Vec::default();
 
@@ -900,9 +974,11 @@ impl phase::SymbolTable<Named> {
             {
                 //                tracing::trace!("@@@ {} := {:?}", symbol.name, symbol.body);
                 let label = format!("type term: {}", symbol.name);
-                match crate::profile::time_if_slow(label, 10.0, || self.type_term(symbol, ctx)) {
+                match crate::profile::time_if_slow(label, 10.0, || {
+                    self.type_term(symbol, ctx, recovering)
+                }) {
                     Ok(typed) => typed_terms.push((symbol, typed)),
-                    Err(failure) => failures.push(failure),
+                    Err(failure) => failures.push((name.clone(), failure)),
                 }
             }
 
@@ -1573,10 +1649,13 @@ impl phase::SymbolTable<Named> {
     }
 
     #[instrument(skip_all)]
+    /// `recovering` is set when checking for an editor, where unknown names have
+    /// been recovered as holes (see `elaborate_for_editor`).
     fn type_term(
         &self,
         symbol: &TermSymbol<ParseInfo, namer::QualifiedName, Identifier>,
         ctx: &mut TypingContext,
+        recovering: bool,
     ) -> Typing<Typed> {
         tracing::debug!("{}, {}", symbol.name, symbol.body);
 
@@ -1730,9 +1809,16 @@ impl phase::SymbolTable<Named> {
                 // Resolving `From (Array Int) (List α)` would pick `α := Int`, but
                 // only because one witness happens to match today -- the same guess
                 // the unannotated path refuses to make.
+                //
+                // Not while recovering for an editor. A hole -- `???`, or an unknown
+                // name recovered as one -- has a type nothing fixes by design, so a
+                // method applied to it always looks ambiguous here. Rejecting the
+                // term would cost the editor the types its hover and typed-hole
+                // actions are built from; no code is generated from that check.
                 let inferred_variables = inferred.variables();
                 for constraint in expr.constraints.apply(&expr.substitutions).iter() {
-                    if constraint.is_parametric()
+                    if !recovering
+                        && constraint.is_parametric()
                         && *constraint.name() != memory_layout_class()
                         && constraint
                             .variables()

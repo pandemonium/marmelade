@@ -17,7 +17,7 @@ use crate::{
     lexer::LexicalAnalyzer,
     parser::{self, ParseError, ParseInfo, Parsed},
     phase, requirements, source_map,
-    typer::{Elaborated, TypeError, TypeErrors, Types},
+    typer::{EditorElaboration, Elaborated, TypeError, TypeErrors, Types},
 };
 
 pub type CompilationUnit = ast::CompilationUnit<ParseInfo>;
@@ -489,18 +489,14 @@ impl Compiler {
         Ok((symbols, reusable))
     }
 
-    /// An editor check which types through unresolved term names as `???` while
-    /// returning their diagnostics. This supplies inferred types for hover and code
-    /// actions without making unresolved names valid in ordinary compilation.
-    pub fn check_reusing_unknown_terms(
+    /// Recover unresolved names as holes and retain types for independent
+    /// declarations when a term fails. The editor publishes the errors alongside
+    /// the index of the declarations it could check.
+    pub fn check_for_editor(
         &self,
         program: CompilationUnit,
         warm: &Elaborated,
-    ) -> Compilation<(
-        phase::SymbolTable<Types>,
-        Elaborated,
-        Vec<Located<NameError>>,
-    )> {
+    ) -> Compilation<(EditorElaboration, Vec<Located<NameError>>)> {
         let symbols = crate::profile::time("front end: import modules", || {
             namer::SymbolTable::import_compilation_unit(program)
         })?;
@@ -518,10 +514,10 @@ impl Compiler {
             return Err(bad_dependencies(&dependencies));
         }
 
-        let (symbols, reusable) = crate::profile::time("type checker: total", || {
-            resolved_symbols.elaborate_compilation_unit_reusing(warm)
+        let elaborated = crate::profile::time("type checker: total", || {
+            resolved_symbols.elaborate_for_editor(warm)
         })?;
-        Ok((symbols, reusable, name_errors))
+        Ok((elaborated, name_errors))
     }
 
     pub fn typecheck_and_compile(&self, program: CompilationUnit) -> Compilation<()> {
