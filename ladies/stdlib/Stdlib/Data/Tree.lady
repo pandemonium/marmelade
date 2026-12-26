@@ -29,6 +29,15 @@ module Tree_Map:
   length :: ∀α β. Tree_Map α β -> Int :=
     foldr (λ_ z. 1 + z) 0
 
+  insert_with :: ∀α β. Ord α |- (β -> β -> β) -> α -> β -> Tree_Map α β -> Tree_Map α β :=
+    λcombine k v map.
+      deconstruct map into
+        Tip -> Node k v Tip Tip
+      | Node k' v' lhs rhs ->
+        if k < k' then Node k' v' (insert_with combine k v lhs) rhs
+        else if k = k' then Node k (combine v v') lhs rhs
+        else Node k' v' lhs (insert_with combine k v rhs)
+
   insert :: ∀α β. Ord α |- α -> β -> Tree_Map α β -> Tree_Map α β := λk v map.
     deconstruct map into
       Tip -> Node k v Tip Tip

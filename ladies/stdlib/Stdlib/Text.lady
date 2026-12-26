@@ -1,3 +1,4 @@
+use Stdlib.Control.Enumerator.
 use Stdlib.Data.Array.
 use Stdlib.Data.List.
 use Stdlib.Data.Perhaps.
@@ -45,6 +46,54 @@ from_list :: List Char -> Text := λcs.
   deconstruct cs into
     Cons c tail -> "`c``from_list tail`"
   | Nil -> ""
+
+trim :: Text -> Text := λtext.
+  let bytes = Text.to_bytes text in
+  let size = Bytes.length bytes in
+  (* Char.is_whitespace recognizes ASCII, so each byte removed is a whole UTF-8 character. *)
+  let whitespace_at = λoffset.
+    let byte = Bytes.get_u8 bytes offset in
+    if byte < 0x80 then Char.is_whitespace (Char.of_byte byte) else false
+  in
+  let leading = λoffset.
+    if offset = size then offset
+    else if whitespace_at offset then leading (offset + 1)
+    else offset
+  in
+  let first = leading 0 in
+  let trailing = λend.
+    if end = first then end
+    else if whitespace_at (end - 1) then trailing (end - 1)
+    else end
+  in
+  let length = trailing size - first in
+  if length = size then text
+  else Text.unsafe_from_bytes (Bytes.slice bytes first length)
+
+split_once :: Text -> Text ->  Perhaps (Text, Text) := λpattern phrase.
+  let pattern = Text.to_bytes pattern in
+  let phrase = Text.to_bytes phrase in
+  let* prefix, suffix = Bytes.split_once pattern phrase in
+  pure (Text.unsafe_from_bytes prefix, Text.unsafe_from_bytes suffix)
+
+split :: Text -> Text -> Unfold Bytes.Split_Cursor Text := λpattern phrase.
+  fmap Text.unsafe_from_bytes (Bytes.split_every (Text.to_bytes pattern) (Text.to_bytes phrase))
+
+split_every :: Text -> Text -> List Text := λpattern phrase.
+  let needle = Text.to_bytes pattern in
+  let bytes = Text.to_bytes phrase in
+  let width = Bytes.length needle in
+  let split = λoffset fields.
+    let start = Bytes.subslice_index needle bytes offset in
+    if start < 0 then
+      List.reverse (Cons (Text.unsafe_from_bytes (Bytes.skip bytes offset)) fields)
+    else
+      let field = Text.unsafe_from_bytes (Bytes.slice bytes offset (start - offset)) in
+      split (start + width) (Cons field fields)
+  in split 0 Nil
+
+unsafe_parse_int :: Text -> Int :=
+  Perhaps.expect "number" ∘ from
 
 module Utf8:
   Fault ::=

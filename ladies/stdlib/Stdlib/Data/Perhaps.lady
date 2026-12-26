@@ -91,6 +91,9 @@ zip :: ∀α β. Perhaps α -> Perhaps β -> Perhaps (α, β) :=
 or_default :: ∀α. (Unit -> α) -> Perhaps α -> α :=
   λdefault pa. deconstruct pa into This a -> a | _ -> default ()
 
+or_else :: ∀α. α -> Perhaps α -> α :=
+  λdefault pa. deconstruct pa into This a -> a | _ -> default
+
 expect :: ∀α. Text -> Perhaps α -> α := λexpectation pa.
   deconstruct pa into
     Nope -> omg_wtf_bbq "`expectation`"

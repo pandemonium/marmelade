@@ -84,6 +84,14 @@ module Int:
 module Char:
   of_byte :: Int -> Char := char_of_byte
 
+  is_whitespace :: Char -> Bool := λc.
+    deconstruct c into
+      ' ' -> true
+    | '\t' -> true
+    | '\n' -> true
+    | '\r' -> true
+    | otherwise -> false
+
 
 module Byte:
   of_char :: Char -> Int := Int.of_char
@@ -351,6 +359,8 @@ module Text:
   (* Length in BYTES (Rust `str::len`), not chars. *)
   length :: Text -> Int := λ(MkText b). Bytes.length b
 
+  is_empty :: Text -> Bool := λt. length t = 0
+
   (* Byte at index `i`, as Int (Rust `str::as_bytes()[i]`). No char indexing. *)
   get :: Text -> Int -> Int := λ(MkText b). Bytes.get_u8 b
 
@@ -374,6 +384,16 @@ signature Eq ::= ∀α.
 
 signature Ord ::= ∀α. Eq α |-
   { compare :: α -> α -> Ordering
+  }
+
+Descending_Comparator ::= ∀α. Descending_Order α
+
+witness ∀α. Eq α |- Eq (Descending_Comparator α) :=
+  { eq := λ(Descending_Order p) (Descending_Order q). eq p q
+  }
+
+witness ∀α. Ord α + Eq α |- Ord (Descending_Comparator α) :=
+  { compare := λ(Descending_Order p) (Descending_Order q). compare q p
   }
 
 (* `=` desugars to `eq`; these primitive witnesses bottom out in the `prim_eq` leaf *)

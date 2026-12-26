@@ -1,3 +1,4 @@
+use Stdlib.Control.Enumerator.
 use Stdlib.Data.Array.
 use Stdlib.Data.Cell.
 
@@ -208,6 +209,12 @@ module Vector:
     let* vec = empty in
     let* _ = extend list vec in
     pure vec
+
+  collect :: ∀α enumeration. Enumerator α enumeration |- enumeration -> IO (Vector α) :=
+    λsource.
+      let* vec = empty in
+      let* _ = enumerate_m (λ_ element. push element vec) () source in
+      pure vec
 
   get_unchecked :: ∀α. Int -> Vector α -> IO α := λindex vec.
     let* state = get_vector_state vec in

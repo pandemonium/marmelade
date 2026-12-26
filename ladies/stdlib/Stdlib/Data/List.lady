@@ -206,6 +206,13 @@ bind :: ∀α β. (α -> List β) -> List α -> List β :=
 cartesian :: ∀α β. List α -> List β -> List (α, β) :=
   λxs ys. bind (λx. map (λy. x, y) ys) xs
 
+take :: ∀α. Int -> List α -> List α := λlen xs.
+  deconstruct xs into
+    Cons x xs ->
+      if len > 0 then Cons x (take (len - 1) xs)
+      else Nil
+  | otherwise -> xs
+
 zip :: ∀α β. List α -> List β -> List (α, β) := λxs ys.
   deconstruct xs, ys into
     Cons x xs, Cons y ys -> Cons (x, y) (zip xs ys)
@@ -222,6 +229,9 @@ unfold :: ∀α s. (s -> Perhaps (α, s)) -> s -> List α := λstep seed.
   deconstruct step seed into
     Nope -> Nil
   | This (element, next_seed) -> Cons element (unfold step next_seed)
+
+collect :: ∀α s. Enumerator α s |- s -> List α :=
+  unfold next
 
 append :: ∀α. List α -> List α -> List α :=
   λxs ys. fold_right Cons ys xs
@@ -274,11 +284,11 @@ find_map :: ∀α β. (α -> Perhaps β) -> List α -> Perhaps β := λp xs.
       Nope -> find_map p xs
     | otherwise -> otherwise
 
-remove_first_if :: ∀α. (α -> Bool) -> List α -> (Perhaps α, List α) := λε list.
+remove_first_if :: ∀α. (α -> Bool) -> List α -> (Perhaps α, List α) := λp list.
   let loop = λprefix suffix.
     deconstruct suffix into
       Cons x suffix ->
-        if ε x then This x, List.append (List.reverse prefix) suffix
+        if p x then This x, List.append (List.reverse prefix) suffix
         else loop (Cons x prefix) suffix
     | Nil -> Nope, list
   in loop Nil list
@@ -298,6 +308,56 @@ text :: ∀α. Display α |- Text -> List α -> Text := λseparator list.
       let tail = concat_texts (map (λy. "`separator``y`") xs) in
       "`x``tail`"
   | Nil -> ""
+
+sort :: ∀α. Ord α |- List α -> List α :=
+  sort_by compare
+
+all :: ∀α. (α -> Bool) -> List α -> Bool := λf list.
+  deconstruct list into
+    Cons x tail ->
+      if f x
+        then all f tail
+        else false
+  | Nil -> true
+
+(* Stable merge sort.  Alternating elements gives two halves without first walking the
+   list for its length; merge takes from the left when the elements compare Equal. *)
+sort_by :: ∀α. (α -> α -> Ordering) -> List α -> List α := λorder.
+  let split = λvalues.
+    deconstruct values into
+      Nil -> Nil, Nil
+    | Cons value Nil -> Cons value Nil, Nil
+    | Cons left (Cons right rest) ->
+        let lefts, rights = split rest in
+        Cons left lefts, Cons right rights
+  in
+  let merge = λleft right.
+    deconstruct left, right into
+      Nil, _ -> right
+    | _, Nil -> left
+    | Cons x xs, Cons y ys ->
+        deconstruct order x y into
+          Greater -> Cons y (merge left ys)
+        | otherwise -> Cons x (merge xs right)
+  in
+  let divide = λvalues.
+    deconstruct values into
+      Nil -> Nil
+    | Cons _ Nil -> values
+    | otherwise ->
+        let left, right = split values in
+        merge (divide left) (divide right)
+  in divide
+
+(* Compute each projection once, then let stable sort_by preserve the input order of
+   elements whose projected keys compare Equal. *)
+sort_on :: ∀α β. Ord β |- (α -> β) -> List α -> List α := λproject values.
+  let decorated = map (λvalue. project value, value) values in
+  let ordered =
+    sort_by
+      (λ(left_key, _) (right_key, _). compare left_key right_key)
+      decorated
+  in map snd ordered
 
 module Associative:
   lookup :: ∀α β. Eq α |- α -> List (α, β) -> Perhaps β := λkey assoc.

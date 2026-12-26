@@ -45,3 +45,8 @@ return_or :: ∀α e. (Unit -> e) -> Perhaps α -> Result e α := λmk_fault pa.
   deconstruct pa into
     This a -> Return a
   | Nope   -> Fault (mk_fault ())
+
+force :: ∀α e. Display e |- Result e α -> α := λra.
+  deconstruct ra into
+    Return x -> x
+  | Fault x  -> omg_wtf_bbq "force failed: `x`"
