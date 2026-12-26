@@ -1,0 +1,48 @@
+==================
+Pipeline operators
+==================
+
+pipe := value |> decode |> render
+forward := decode >> validate >> render
+backward := render ∘ validate ∘ decode
+
+multiline :=
+     value
+  |> decode
+  |> render
+
+---
+
+(source_file
+  (declaration
+    (value_name)
+    (assign))
+  (identifier)
+  (operator)
+  (identifier)
+  (operator)
+  (identifier)
+  (declaration
+    (value_name)
+    (assign))
+  (identifier)
+  (operator)
+  (identifier)
+  (operator)
+  (identifier)
+  (declaration
+    (value_name)
+    (assign))
+  (identifier)
+  (operator)
+  (identifier)
+  (operator)
+  (identifier)
+  (declaration
+    (value_name)
+    (assign))
+  (identifier)
+  (operator)
+  (identifier)
+  (operator)
+  (identifier))

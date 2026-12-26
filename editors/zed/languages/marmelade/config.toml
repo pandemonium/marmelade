@@ -1,0 +1,16 @@
+name = "Marmelade"
+grammar = "marmelade"
+path_suffixes = ["lady"]
+# Marmelade has no line comment; `(* ... *)` is all there is.
+block_comment = ["(* ", " *)"]
+autoclose_before = ",;:.)}]"
+word_characters = ["'", "_"]
+# Keep the backslash in completion queries such as `\l`.
+completion_query_characters = ["\\"]
+brackets = [
+    { start = "{", end = "}", close = true, newline = true },
+    { start = "[", end = "]", close = true, newline = true },
+    { start = "(", end = ")", close = true, newline = true },
+    { start = "\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "`", end = "`", close = true, newline = false, not_in = ["comment"] },
+]

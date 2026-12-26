@@ -1,0 +1,26 @@
+{
+  "grammars": [
+    {
+      "name": "marmelade",
+      "camelcase": "Marmelade",
+      "scope": "source.marmelade",
+      "file-types": [
+        "lady"
+      ],
+      "highlights": [
+        "../zed/languages/marmelade/highlights.scm"
+      ],
+      "injections": []
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Marmelade grammar for tree-sitter",
+    "authors": [
+      {
+        "name": "Patrik Andersson"
+      }
+    ]
+  }
+}
