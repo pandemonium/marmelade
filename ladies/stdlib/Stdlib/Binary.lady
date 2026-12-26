@@ -1,5 +1,5 @@
 (* Stdlib.Binary: combinators for working with binary data -- the Get reader monad, *)
-(* the Put writer monad, checked slicing, ranges, memory-mapped files. The byte/buffer *)
+(* the Put writer monad, checked slicing and ranges. The byte/buffer *)
 (* PRIMITIVES (Bytes/Buffer + their accessors) live in the always-imported Prelude; this *)
 (* module composes on their PUBLIC surface (Bytes.get_u8/slice/length, Buffer.put_u8/...) *)
 (* and never touches the raw internals. Its own foreigns speak the opaque erased types. *)
@@ -8,21 +8,10 @@ use Stdlib.Control.
 use Stdlib.Control.State.
 use Stdlib.IO.
 
-foreign Raw_Mmap
-
-foreign [ MMap ] raw_mmap_open   :: Text -> Result Int Raw_Mmap
-foreign [ MMap ] raw_mmap_close  :: Raw_Mmap -> Unit
-foreign [ MMap ] raw_mmap_len    :: Raw_Mmap -> Int
-foreign [ MMap ] raw_mmap_get_u8 :: Raw_Mmap -> Int -> Int
-foreign [ MMap ] raw_mmap_closed :: Raw_Mmap -> Bool
-foreign [ MMap ] raw_mmap_slice  :: Raw_Mmap -> Int -> Int -> Result Int Bytes
-foreign [ MMap ] raw_mmap_read   :: Raw_Mmap -> Int -> Int -> Result Int Bytes
 foreign raw_move_range  :: Buffer -> Int -> Int -> Result Int Bytes
 foreign raw_copy_range  :: Buffer -> Int -> Int -> Result Int Bytes
-foreign [ File_System ] raw_write_file :: Bytes -> Text -> Int
 
 (* Reconsider this. *)
-Mmap_Error   ::= Mmap_io Int
 Buffer_Error ::= Out_of_range
 
 (* It is not obvious that this is the correct solution. Is there really *)
@@ -47,10 +36,6 @@ witness From Bytes (Perhaps Int) :=
 
 witness Display Read_Error :=
   { display := λ_. "out of bounds"
-  }
-
-witness Display Mmap_Error :=
-  { display := λ(Mmap_io code). "mmap error `code`"
   }
 
 witness Display Buffer_Error :=
@@ -91,21 +76,6 @@ move_range :: Buffer -> Int -> Int -> IO (Result Buffer_Error Bytes) := λbuf of
 copy_range :: Buffer -> Int -> Int -> IO (Result Buffer_Error Bytes) := λbuf off n.
   let* r = IO.suspend (λ_. raw_copy_range buf off n) in
   pure (tag_range r)
-
-write_file :: Bytes -> Text -> IO Int := λbs path.
-  IO.suspend (λ_. raw_write_file bs path)
-
-(* Map a whole file to Bytes; the mapping's lifetime is the GC's (the Bytes borrows the *)
-(* region). Faults (Mmap_io) only at the open. *)
-(* Why is this function in Binary? *)
-mmap :: Text -> IO (Result Mmap_Error Bytes) := λpath.
-  let* opened = IO.suspend (λ_. raw_mmap_open path) in
-  deconstruct opened into
-    Fault code -> pure (Fault (Mmap_io code))
-  | Return m   ->
-      deconstruct raw_mmap_slice m 0 (raw_mmap_len m) into
-        Return bs   -> pure (Return bs)
-      | Fault code  -> pure (Fault (Mmap_io code))
 
 (* ----------------------------------------------------------------- The Get monad *)
 (* Get carries the Bytes in the monad (a Reader) alongside the cursor (State), so reads *)

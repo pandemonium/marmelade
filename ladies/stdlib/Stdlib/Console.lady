@@ -422,8 +422,10 @@ read_masked_line :: Markup -> Console (Perhaps Text) := λquestion.
 
 (* Run an arbitrary `IO` action inside a console program:
 
-       let* text = Console.lift_io (Files.read_file "notes.txt") in
-       Console.write_plain_line text
+       let* contents = Console.lift_io (Files.read_contents "notes.txt") in
+       deconstruct contents into
+         Return text -> Console.write_plain_line text
+       | Fault fault -> Console.write_plain_line "Could not read notes.txt (`fault`)"
 
    A lifted action is opaque -- only `execute` can run it. *)
 lift_io :: ∀α. IO α -> Console α := λaction. lift_free (Lift action)

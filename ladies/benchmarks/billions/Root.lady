@@ -8,7 +8,7 @@ use Stdlib.Threading.
 
 module Stats.
 
-Fault ::= File_IO (Binary.Mmap_Error)
+Fault ::= File_IO (Files.Mmap_Error)
 
 witness Display Fault :=
   { display := λe.
@@ -214,7 +214,7 @@ aggregate_in_parallel :: Int -> Bytes -> IO (Stats.Cheeky_Map Text Aggregate_Sta
     | Cons first rest -> merge_all first rest
 
 read_file_data :: Text -> IO (Result Fault (List (Text, Aggregate_Stats))) := λfile_path.
-  let* file_bytes = Binary.mmap file_path in
+  let* file_bytes = Files.mmap file_path in
   deconstruct file_bytes into
     Return file_bytes ->
       (* One statically assigned piece per hardware thread. *)

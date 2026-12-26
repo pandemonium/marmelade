@@ -85,8 +85,8 @@ print_trunc :: Bytes -> IO Unit := λs.
 
 program :: IO Unit :=
   let* payload = build in
-  let* _       = write_file payload path in
-  let* result  = mmap path in         (* map the whole file straight to Bytes *)
+  let* _       = Files.write_bytes payload path in
+  let* result  = Files.mmap path in         (* map the whole file straight to Bytes *)
   deconstruct result into
     Fault _  -> IO.output "mmap-failed"
   | Return s ->

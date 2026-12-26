@@ -1,38 +1,127 @@
+use Stdlib.IO.
+use Stdlib.Control.
+
+foreign Raw_Mmap
+
+foreign [ MMap ] raw_mmap_open   :: Text -> Result Int Raw_Mmap
+foreign [ MMap ] raw_mmap_close  :: Raw_Mmap -> Unit
+foreign [ MMap ] raw_mmap_len    :: Raw_Mmap -> Int
+foreign [ MMap ] raw_mmap_get_u8 :: Raw_Mmap -> Int -> Int
+foreign [ MMap ] raw_mmap_closed :: Raw_Mmap -> Bool
+foreign [ MMap ] raw_mmap_slice  :: Raw_Mmap -> Int -> Int -> Result Int Bytes
+foreign [ MMap ] raw_mmap_read   :: Raw_Mmap -> Int -> Int -> Result Int Bytes
+
+foreign [ File_System ] raw_write_file :: Bytes -> Text -> Int
+foreign [ File_System ] raw_read_file_contents_to_text :: Text -> Result Fault Text
+
+Fault ::=
+    Invalid_Path
+  | Path_Too_Long
+  | No_Such_File_Or_Directory
+  | Permission_Denied
+  | Not_A_Directory
+  | Is_A_Directory
+  | Invalid_UTF8
+  | Open_Failed
+  | Read_Failed
+  | Close_Failed
+
+witness Display Fault :=
+  { display := λfault.
+      deconstruct fault into
+        Invalid_Path              -> "invalid path"
+      | Path_Too_Long             -> "path too long"
+      | No_Such_File_Or_Directory -> "no such file or directory"
+      | Permission_Denied         -> "permission denied"
+      | Not_A_Directory           -> "not a directory"
+      | Is_A_Directory            -> "is a directory"
+      | Invalid_UTF8              -> "invalid UTF-8"
+      | Open_Failed               -> "could not open file"
+      | Read_Failed               -> "could not read file"
+      | Close_Failed              -> "could not close file"
+  }
+
+Mmap_Error ::= Mmap_io Int
+
+witness Display Mmap_Error :=
+  { display := λ(Mmap_io code). "mmap error `code`"
+  }
+
+write_bytes :: Bytes -> Text -> IO Int := λbs path.
+  IO.suspend (λ_. raw_write_file bs path)
+
+(* Read and validate a whole UTF-8 file. *)
+read_contents :: Text -> IO (Result Fault Text) := λpath.
+  IO.suspend (λ_. raw_read_file_contents_to_text path)
+
+(* Map a whole file to Bytes; the mapping's lifetime is the GC's (the Bytes borrows the *)
+(* region). Faults (Mmap_io) only at the open. *)
+mmap :: Text -> IO (Result Mmap_Error Bytes) := λpath.
+  let* opened = IO.suspend (λ_. raw_mmap_open path) in
+  deconstruct opened into
+    Fault code -> pure (Fault (Mmap_io code))
+  | Return m   ->
+      deconstruct raw_mmap_slice m 0 (raw_mmap_len m) into
+        Return bs   -> pure (Return bs)
+      | Fault code  -> pure (Fault (Mmap_io code))
+
+(* Draft handle API.
 foreign FILE
-foreign [ File_System ] errno :: Int
 foreign [ File_System ] fopen :: Text -> Text -> FILE
 foreign [ File_System ] fclose :: FILE -> Unit
 
-opaque File ::= MkFile FILE
+opaque File ::= File_Handle FILE
 
-Open_Mode ::= Reading | Writing | Read_Write | Append
+Open_Mode ::= Reading | Writing | Reading_And_Writing | Appending
 
 module Open_Mode:
-  (* Be able to combine these? *)
+  (* Be able to combine these? * )
   as_text :: Open_Mode -> Text := λmode.
     deconstruct mode into
-      Readig     -> "r"
-    | Writing    -> "w"
-    | Read_Write -> "rw"
-    | Append     -> "a"
+      Readig              -> "r"
+    | Writing             -> "w"
+    | Reading_And_Writing -> "rw"
+    | Appending           -> "a"
 
 
-Errno ::=
-    Success
-  | No_such_file_or_directory
+Path_Name ::=
+  Root
+| Home
+| Parent
+| Current
+| Child Text
 
-module Errno:
-  read :: IO Errno := 
-    let decode =
-    IO.suspend (λ_. errno)
+Path ::=
+  Directory Path_Name Text
+| File Path_Name Text
 
-Fault ::= X
+opaque File_Path ::=
+  Mk_File_Path Path_Name Text
 
-module Fault:
-  try_from_errno :: IO (Perhaps Fault) := λerrno.
+module File_Path:
+  parse :: Text -> Option File_Path := λpath_name.
+    Nope
 
+opaque Directory_Path ::= Mk_Directory_Path Path_Name Text
+  parse :: Text -> Option Directory_Path := λpath_name.
+    Nope
+
+(* This can have open and close -- you are on your own. * )
 module File:
-  open :: Text -> Open_Mode -> IO (Result Fault File) := λfile_path open_mode.
+  open :: Open_Mode -> File_Path -> IO (Result Fault File) := λfile_path open_mode.
     let mode_text = Open_Mode.as_text open_mode in
     let* handle = IO.suspend (λ_. fopen file_path mode_text) in
-    pure (MkFile handle)
+    pure (File_Handle handle)
+
+
+opaque File_IO ::= ∀α.
+  Mk_File_IO (File -> IO (Result Fault α))
+
+module File_IO:
+  module Stdlib.Binary.
+
+  read_to_text :: File_Path -> IO (File_IO Text) := λpath.
+    let read = λfile_handle.
+
+    in Mk_File_IO read
+*)

@@ -21,8 +21,8 @@ read_first :: Get Read_Error Int := u8
 (* Inside the mapping: view the first two bytes, then read byte 0 through it. *)
 program :: IO Unit :=
   let* payload = build_payload in
-  let* _       = write_file payload path in
-  let* result  = mmap path in         (* map the whole file to Bytes *)
+  let* _       = Files.write_bytes payload path in
+  let* result  = Files.mmap path in         (* map the whole file to Bytes *)
   deconstruct result into
     Fault _   -> IO.output "mmap-failed"
   | Return bs ->

@@ -424,11 +424,11 @@ save :: Text -> Game -> IO (Result Save_Fault Unit) := λpath game.
   let* buffer = Buffer.new_buffer 4096 in
   let* _ = run_put (put_game game) buffer in
   let* bytes = Buffer.move buffer in
-  let* written = write_file bytes path in
-  if written < 0 then pure (Fault (Save_Write_Failed written)) else pure (Return ())
+  let* written = Files.write_bytes bytes path in
+  if written = 0 then pure (Return ()) else pure (Fault (Save_Write_Failed written))
 
 load :: Text -> IO (Result Save_Fault Game) := λpath.
-  let* mapped = mmap path in
+  let* mapped = Files.mmap path in
   deconstruct mapped into
-    Fault (Mmap_io code) -> pure (Fault (Save_Read_Failed code))
+    Fault (Files.Mmap_io code) -> pure (Fault (Save_Read_Failed code))
   | Return bytes -> pure (run_get get_game bytes)

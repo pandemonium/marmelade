@@ -1,0 +1,25 @@
+use Stdlib.
+
+program :: IO Unit :=
+  let* valid = Files.read_contents "ladies/c_examples/10_read_contents/expected" in
+  let* _ =
+    deconstruct valid into
+      Return _ -> IO.output "read valid UTF-8"
+    | Fault fault -> IO.output "unexpected fault: `fault`"
+  in
+  let* missing = Files.read_contents "ladies/c_examples/10_read_contents/missing.txt" in
+  let* _ =
+    deconstruct missing into
+      Fault Files.No_Such_File_Or_Directory -> IO.output "missing file"
+    | Fault fault -> IO.output "unexpected fault: `fault`"
+    | Return _ -> IO.output "unexpected success"
+  in
+  let* invalid = Files.read_contents "ladies/c_examples/10_read_contents/invalid_utf8.bin" in
+  deconstruct invalid into
+    Fault Files.Invalid_UTF8 -> IO.output "invalid UTF-8"
+  | Fault fault -> IO.output "unexpected fault: `fault`"
+  | Return _ -> IO.output "unexpected success"
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  IO.unsafe_run_IO program

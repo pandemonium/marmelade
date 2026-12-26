@@ -8,7 +8,7 @@ module Random.
 module Json.
 module Threading.
 module Browser.
-(* module Files. *)
+module Files.
 module Console.
 
 use Stdlib.Data.
