@@ -1,8 +1,8 @@
 //! The Zed side of Marmelade support.
 //!
 //! Highlighting needs no code -- it is the grammar and the queries. This exists to
-//! point Zed at the `lady-lsp` binary and to tell that server where the standard
-//! library lives, which is the one thing it cannot work out on its own.
+//! point Zed at the language server, and to present its completions. The server finds
+//! the standard library by itself.
 
 use zed_extension_api::{
     self as zed,
@@ -14,12 +14,12 @@ use zed_extension_api::{
 
 struct Marmelade;
 
-/// The server binary, as named in `extension.toml`.
+/// The server's key in Zed's settings, as named in `extension.toml`.
 const SERVER: &str = "lady-lsp";
 
-/// Where `--library` points when nothing says otherwise: the layout of the
-/// Marmelade repository itself.
-const DEFAULT_LIBRARY: &str = "ladies/stdlib";
+/// The Marmelade toolchain's command, and what makes it a language server.
+const TOOLCHAIN: &str = "lady";
+const SERVE: &str = "lsp";
 
 impl zed::Extension for Marmelade {
     fn new() -> Self {
@@ -31,36 +31,32 @@ impl zed::Extension for Marmelade {
         id: &LanguageServerId,
         worktree: &Worktree,
     ) -> Result<zed::Command> {
-        let configured = settings(id, worktree)
-            .and_then(|settings| settings.binary)
-            .and_then(|binary| binary.path)
-            .or_else(|| worktree.which(SERVER));
+        // Deliberately not looked for inside the worktree: that would run a binary out
+        // of whatever folder happens to be open. A project that wants its own server
+        // says so in `.zed/settings.json`, which Zed asks the user to trust first.
+        let binary = settings(id, worktree).and_then(|settings| settings.binary);
+        let (path, arguments) = binary
+            .map(|binary| (binary.path, binary.arguments))
+            .unwrap_or_default();
 
-        let command = match configured {
-            Some(command) => command,
-            // Building the compiler leaves the server here, so a checkout of the
-            // Marmelade repository needs neither a PATH entry nor configuration.
-            // Only a directory has a `target/` under it: opening a lone file makes
-            // the file itself the worktree root, and guessing from that would fail
-            // as a spawn error rather than as advice.
-            None if !worktree.root_path().ends_with(".lady") => {
-                format!("{}/target/release/{SERVER}", worktree.root_path())
-            }
-            None => {
-                return Err(format!(
-                    "`{SERVER}` was not found. Put it on PATH (`cargo install --path lsp` \
-                     in the Marmelade repository), open that repository as a folder, or set \
-                     `\"lsp\": {{ \"{SERVER}\": {{ \"binary\": {{ \"path\": \"…\" }} }} }}` \
-                     in your Zed settings."
-                ));
-            }
-        };
-
-        Ok(zed::Command {
-            command,
-            args: Vec::new(),
-            env: Vec::new(),
-        })
+        match (path, worktree.which(TOOLCHAIN)) {
+            (Some(command), _) => Ok(zed::Command {
+                command,
+                args: arguments.unwrap_or_default(),
+                env: Vec::new(),
+            }),
+            (None, Some(command)) => Ok(zed::Command {
+                command,
+                args: arguments.unwrap_or_else(|| vec![SERVE.to_owned()]),
+                env: Vec::new(),
+            }),
+            (None, None) => Err(format!(
+                "`{TOOLCHAIN}` was not found on PATH. Install the Marmelade toolchain \
+                 (`just install` in the Marmelade repository), or set \
+                 `\"lsp\": {{ \"{SERVER}\": {{ \"binary\": {{ \"path\": \"…\" }} }} }}` \
+                 in your Zed settings."
+            )),
+        }
     }
 
     fn language_server_initialization_options(
@@ -68,17 +64,7 @@ impl zed::Extension for Marmelade {
         id: &LanguageServerId,
         worktree: &Worktree,
     ) -> Result<Option<serde_json::Value>> {
-        // Anything the user configured wins outright: they may be pointing at a
-        // library outside the worktree entirely.
-        if let Some(options) =
-            settings(id, worktree).and_then(|settings| settings.initialization_options)
-        {
-            return Ok(Some(options));
-        }
-
-        Ok(Some(serde_json::json!({
-            "library": format!("{}/{DEFAULT_LIBRARY}", worktree.root_path()),
-        })))
+        Ok(settings(id, worktree).and_then(|settings| settings.initialization_options))
     }
 
     fn label_for_completion(

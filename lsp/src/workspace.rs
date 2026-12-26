@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use lady_toolchain::Toolchain;
+
 use crate::uri;
 
 /// The compiler's unit of work: a directory holding `Root.lady`, plus the library
@@ -25,8 +27,8 @@ pub struct Workspace {
     /// LSP document versions for open buffers. Diagnostics carry the version they
     /// were computed from so the client can reject one that crossed a newer edit.
     versions: HashMap<PathBuf, i32>,
-    /// `--library`, from the client's `initializationOptions.library`, else
-    /// `LADY_LIBRARY`, else `ladies/stdlib` under a workspace folder.
+    /// The library, if the client's `initializationOptions.library` names one.
+    /// Otherwise it is the toolchain's; see `library_for`.
     library: Option<PathBuf>,
     folders: Vec<PathBuf>,
     /// The last program a file resolved to. A library module has no `Root.lady`
@@ -53,8 +55,7 @@ impl Workspace {
             .get("initializationOptions")
             .and_then(|options| options.get("library"))
             .and_then(serde_json::Value::as_str)
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("LADY_LIBRARY").map(PathBuf::from));
+            .map(PathBuf::from);
 
         Self {
             buffers: HashMap::new(),
@@ -146,20 +147,19 @@ impl Workspace {
         Some(program)
     }
 
-    /// A configured library wins; otherwise look for `ladies/stdlib` upwards from
-    /// the program and across the workspace folders, which is where it sits in this
-    /// repository and in anything laid out like it.
+    /// A configured library wins; otherwise it is the one `lady build` would use,
+    /// except that a checkout open in the editor counts even for a program outside it.
     fn library_for(&self, source: &Path) -> PathBuf {
-        if let Some(library) = &self.library {
-            return library.clone();
-        }
+        let near = std::iter::once(source).chain(self.folders.iter().map(PathBuf::as_path));
 
-        source
-            .ancestors()
-            .chain(self.folders.iter().map(PathBuf::as_path))
-            .map(|directory| directory.join(DEFAULT_LIBRARY))
-            .find(|candidate| candidate.is_dir())
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_LIBRARY))
+        match &self.library {
+            Some(library) => library.clone(),
+            // With nowhere to unpack to there is no library, and the check says so:
+            // the missing module it reports is under this path.
+            None => Toolchain::find(near)
+                .map(|toolchain| toolchain.library)
+                .unwrap_or_else(|_| PathBuf::from(DEFAULT_LIBRARY)),
+        }
     }
 }
 

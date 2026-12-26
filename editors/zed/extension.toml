@@ -1,6 +1,6 @@
 id = "marmelade"
 name = "Marmelade"
-version = "0.2.0"
+version = "0.3.0"
 schema_version = 1
 description = "Marmelade (.lady): highlighting, and diagnostics via lady-lsp."
 authors = ["Patrik Andersson <pandersson@gmail.com>"]
@@ -14,14 +14,13 @@ version = "0.7.0"
 
 # Zed only registers a grammar that is declared here, but for a locally
 # installed extension it never looks at these fields: what gets loaded is the
-# prebuilt `grammars/marmelade.wasm`. Fill them in -- and drop the .wasm -- once
-# tree-sitter-marmelade has a repository of its own. See ../README.md.
+# prebuilt `grammars/marmelade.wasm`. Publishing fills them in; see ../README.md.
 [grammars.marmelade]
 repository = ""
 rev = ""
 
-# The server binary is found on PATH, or at `target/release/lady-lsp` under the
-# worktree; `"lsp": { "lady-lsp": { "binary": { "path": ... } } }` overrides.
+# The server is `lady lsp`, with `lady` found on PATH;
+# `"lsp": { "lady-lsp": { "binary": { "path": ... } } }` overrides.
 [language_servers.lady-lsp]
 name = "Marmelade"
 languages = ["Marmelade"]

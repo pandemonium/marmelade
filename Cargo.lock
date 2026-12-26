@@ -198,15 +198,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "lady"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "lady-lsp",
+ "lady-toolchain",
+ "lukas",
+ "thiserror",
+]
+
+[[package]]
 name = "lady-lsp"
 version = "0.1.0"
 dependencies = [
+ "lady-toolchain",
  "lsp-server",
  "lsp-types",
  "lukas",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "lady-toolchain"
+version = "0.1.0"
 
 [[package]]
 name = "lazy_static"

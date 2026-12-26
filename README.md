@@ -2,6 +2,31 @@ Marmelade is a functional programming language in the spirit of the ML family.
 
 It supports System F with algebraic data types. Has pattern matching and string interpolation. It is actively developed and at this point I am adding type class support.
 
+## Getting started
+
+From a checkout of this repository, once per machine (needs Rust, clang and
+[just](https://just.systems)):
+
+```sh
+just install    # `lady` with cargo, and the Zed extension
+```
+
+After that the checkout is not involved. In any directory:
+
+```sh
+lady init       # Root.lady and .gitignore
+lady run        # check, compile, link, run
+```
+
+`lady check` reports errors and builds nothing, `lady build` stops at the executable
+in `build/`, and `lady run -- a b` passes arguments on. The standard library and the
+C runtime are inside `lady`, which unpacks them to `~/.marmelade` (or
+`MARMELADE_HOME`) on first use. Inside a checkout of this repository it uses the
+checkout's own instead, and `LADY_LIBRARY` overrides the library anywhere.
+
+`lady` builds for the machine it runs on. For the other targets, below, use
+`compile-lady.sh`.
+
 ## Native-backend targets and capabilities
 
 Foreign values state the capability they consume at the implementation boundary:

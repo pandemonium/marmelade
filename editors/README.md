@@ -7,34 +7,35 @@ compiler's own front end — see `../notes/language-server.md`.
 
 ## Install (local)
 
-Both wasm artifacts are checked in — `zed/grammars/marmelade.wasm` (the grammar)
-and `zed/extension.wasm` (the extension itself) — so installing stays a copy;
-nothing is fetched or built.
-
 ```sh
-cargo build --release -p lady-lsp   # the server the extension will look for
-cp -R editors/zed ~/Library/Application\ Support/Zed/extensions/installed/marmelade
+just install        # `lady` on PATH, and the extension in Zed
+just install-zed    # only the extension
 ```
+
+Both wasm artifacts are checked in — `zed/grammars/marmelade.wasm` (the grammar)
+and `zed/extension.wasm` (the extension itself) — so installing the extension is a
+copy into Zed's `extensions/installed/marmelade`; nothing is fetched or built.
 
 Zed notices the new directory, rebuilds its extension index, and picks the
 language up by the `.lady` suffix; the status bar reads **Marmelade**.
 
 ### Where the server comes from
 
-The extension looks for `lady-lsp` in this order:
+The extension runs, in this order:
 
-1. `"lsp": { "lady-lsp": { "binary": { "path": "…" } } }` in your Zed settings;
-2. `lady-lsp` on `PATH` (`cargo install --path lsp` puts it there);
-3. `target/release/lady-lsp` under the open worktree — which is why a checkout of
-   this repository needs no configuration at all.
+1. `"lsp": { "lady-lsp": { "binary": { "path": "…" } } }` in Zed's settings, the
+   user's or the project's;
+2. `lady lsp`, with `lady` found on `PATH`.
 
-Open the repository as a *folder*: with a lone file open, the worktree root is
-that file, and there is no `target/` under it. The extension says so rather than
-failing as a spawn error.
+It does not look for a server inside the open folder by itself: that would run a
+binary out of whatever happens to be open. This repository asks for its own in
+`.zed/settings.json` — `target/release/lady-lsp`, so build it first with
+`cargo build --release -p lady-lsp` — and Zed wants the folder trusted before it
+starts that.
 
-The library path (`--library`) is passed to the server as an initialization
-option: `<worktree>/ladies/stdlib` by default, or whatever
-`initialization_options` in your LSP settings says.
+The server finds the standard library itself: the one in a Marmelade checkout, if
+the program or an open folder is in one, and otherwise the one it carries.
+`"initialization_options": { "library": "…" }` in the LSP settings overrides it.
 
 ### When the editor and the server disagree
 
@@ -123,7 +124,7 @@ WASI=~/Library/Application\ Support/Zed/extensions/build/wasi-sdk/bin
   -Wl,--export=tree_sitter_marmelade -I src src/parser.c
 ```
 
-Then copy `editors/zed` over the installed copy again. Query files
+Then `just install-zed` again. Query files
 (`zed/languages/marmelade/*.scm`) are read from disk, so editing those needs no
 rebuild -- only a Zed restart.
 
@@ -133,8 +134,7 @@ rebuild -- only a Zed restart.
 excluded from the workspace (it targets wasm, not the host):
 
 ```sh
-cargo build --manifest-path editors/zed/Cargo.toml --release --target wasm32-wasip2
-cp editors/zed/target/wasm32-wasip2/release/lady_zed.wasm editors/zed/extension.wasm
+just extension
 ```
 
 `wasm32-wasip2` emits the component directly, which is what Zed loads; the usual
@@ -143,14 +143,15 @@ plus an adapter, and needs the grammar to live in a git repository.
 
 ## Publishing
 
-Zed fetches grammars from git. To publish, move `tree-sitter-marmelade/` into a
-repository of its own, delete `zed/grammars/marmelade.wasm`, and point the
-manifest at it:
+Zed builds grammars from git, but not necessarily from a repository of their own:
+the manifest takes a `path`, as does the registry's entry for the extension. To
+publish, delete the checked-in `.wasm` files and point the manifest here:
 
 ```toml
 [grammars.marmelade]
-repository = "https://github.com/<you>/tree-sitter-marmelade"
+repository = "https://github.com/pandemonium/lukas-rs"
 rev = "<commit sha>"
+path = "editors/tree-sitter-marmelade"
 ```
 
 ## How it works, and what it does not do

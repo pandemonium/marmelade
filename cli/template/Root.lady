@@ -1,0 +1,6 @@
+(* The program starts at `start`. *)
+
+use Stdlib.
+
+start :: Int -> Unit := λ_.
+  print_endline "Hello from Marmelade"

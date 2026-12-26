@@ -20,8 +20,11 @@ struct Server {
 
 impl Server {
     fn start(repository: &Path) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_lady-lsp"))
-            .current_dir(repository)
+        Self::launch(Command::new(env!("CARGO_BIN_EXE_lady-lsp")).current_dir(repository))
+    }
+
+    fn launch(command: &mut Command) -> Self {
+        let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -4433,4 +4436,55 @@ fn every_declaration_that_does_not_resolve_is_reported() {
 
     server.shutdown();
     let _ = fs::remove_dir_all(&directory);
+}
+
+/// A project somewhere else on the machine, opened by an editor that has been told
+/// nothing: the server brings its own library.
+#[test]
+fn a_project_outside_the_repository_needs_no_configuration() {
+    let directory = program_directory("standalone")
+        .canonicalize()
+        .expect("the program directory");
+    let root = directory.join("Root.lady");
+    let program = "use Stdlib.\n\nstart :: Int -> Unit := λ_.\n  print_endline \"ok\"\n";
+    fs::write(&root, program).expect("write the program");
+
+    let mut server = Server::launch(
+        Command::new(env!("CARGO_BIN_EXE_lady-lsp"))
+            .current_dir(&directory)
+            .env("MARMELADE_HOME", directory.join("home"))
+            .env_remove("LADY_LIBRARY"),
+    );
+    server.request(
+        "initialize",
+        serde_json::json!({
+            "processId": std::process::id(),
+            "rootUri": null,
+            "capabilities": {},
+            "workspaceFolders": [{ "uri": format!("file://{}", directory.display()), "name": "mine" }],
+        }),
+    );
+    server.notify("initialized", serde_json::json!({}));
+    server.notify(
+        "textDocument/didOpen",
+        serde_json::json!({ "textDocument": {
+            "uri": format!("file://{}", root.display()),
+            "languageId": "marmelade", "version": 1, "text": program,
+        }}),
+    );
+    let diagnostics = server.diagnostics_for(&root);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    server.notify(
+        "textDocument/didChange",
+        serde_json::json!({
+            "textDocument": { "uri": format!("file://{}", root.display()), "version": 2 },
+            "contentChanges": [{ "text": program.replace("\"ok\"", "(1 + \"x\")") }],
+        }),
+    );
+    let diagnostics = server.diagnostics_for(&root);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(directory);
 }

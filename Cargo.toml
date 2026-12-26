@@ -1,7 +1,7 @@
 [workspace]
 # The language server lives in its own crate so the compiler keeps its five
 # dependencies: nothing in `lukas` should have to build serde to compile a program.
-members = ["lsp"]
+members = ["cli", "lsp", "toolchain"]
 # The Zed extension is a wasm component built against Zed's own API, not part of
 # this workspace's host build.
 exclude = ["editors/zed"]
