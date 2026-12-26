@@ -84,8 +84,7 @@ witness ∀α. Eq α |- Eq (List1 α) :=
   }
 
 witness ∀α. Enumerator α (List α) :=
-  { size_hint := λ_. Nope
-    next := λxs.
+  { next := λxs.
       deconstruct xs into
         Nil -> Nope
       | Cons element remains -> This (element, remains)

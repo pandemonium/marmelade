@@ -159,11 +159,13 @@ module Buffer:
 (* What can be searched for in a `Bytes`, dispatched on the pattern's TYPE -- the same
    idea as Rust's `Pattern` trait behind `str::find`. `Bytes.position bs ';'` selects the
    `Int` witness and runs `memchr`; `Bytes.position bs is_digit` selects the arrow
-   witness and runs the per-byte loop. Keeping these as separate witnesses rather than
+   witness and runs the per-byte loop. A Bytes pattern searches for a sub-slice.
+   Keeping these as separate witnesses rather than
    one predicate function means the fast path is chosen by the type, so it cannot
    silently stop firing the way a `λb. b = c` rewrite rule would. *)
 signature Byte_Pattern ::= ∀π.
-  { find_bytes :: π -> Bytes -> Int -> Perhaps Int
+  { (* Start and exclusive end of the first match at or after the offset. *)
+    find_bytes :: π -> Bytes -> Int -> Perhaps (Int, Int)
   }
 
 module Bytes:
@@ -208,9 +210,10 @@ module Bytes:
   (* Reads are genuinely pure -- no IO. *)
   length :: Bytes -> Int := λ(Bytes s). raw_slice_len s
 
-  (* Unchecked zero-copy sub-view; caller ensures 0 <= from <= to <= length. *)
-  slice :: Bytes -> Int -> Int -> Bytes := λ(Bytes s) from to.
-    Bytes (raw_sub s from to)
+  (* Unchecked zero-copy sub-view. Requires from >= 0, length >= 0, and
+     from + length <= the source length. *)
+  slice :: Bytes -> Int -> Int -> Bytes := λ(Bytes s) from length.
+    Bytes (raw_sub s from length)
 
   (* Unchecked split at `n` -> (prefix [0,n), suffix [n,length)). *)
   split_at :: Bytes -> Int -> (Bytes, Bytes) := λ(Bytes s) n.
@@ -242,7 +245,7 @@ module Bytes:
   witness Byte_Pattern Int :=
     { find_bytes := λbyte (Bytes s) offset.
         let found = raw_position s offset byte in
-        if found < 0 then Nope else This found
+        if found < 0 then Nope else This (found, found + 1)
     }
 
   (* A predicate: one indirect call per byte, unavoidably. *)
@@ -251,10 +254,37 @@ module Bytes:
         let length = raw_slice_len s in
         let scan = λi.
           if i < length then
-            if p (raw_get_u8 s i) then This i else scan (i + 1)
+            if p (raw_get_u8 s i) then This (i, i + 1) else scan (i + 1)
           else Nope
         in
           if offset < 0 then Nope else scan offset
+    }
+
+  (* Return the first match at or after the offset, or -1. Empty patterns have no
+     match. Use memchr for the first byte, then compare the rest in place. *)
+  subslice_index :: Bytes -> Bytes -> Int -> Int := λ(Bytes needle) (Bytes source) offset.
+    let width = raw_slice_len needle in
+    let last_start = raw_slice_len source - width in
+    if width = 0 or offset < 0 or offset > last_start then -1
+    else
+      let first = raw_get_u8 needle 0 in
+      let matches_at = λstart i.
+        if i = width then true
+        else if raw_get_u8 needle i = raw_get_u8 source (start + i) then
+          matches_at start (i + 1)
+        else false
+      in
+      let scan = λfrom.
+        let found = raw_position source from first in
+        if found < 0 or found > last_start then -1
+        else if matches_at found 1 then found
+        else scan (found + 1)
+      in scan offset
+
+  witness Byte_Pattern Bytes :=
+    { find_bytes := λneedle source offset.
+        let found = subslice_index needle source offset in
+        if found < 0 then Nope else This (found, found + length needle)
     }
 
   (* First index matching `pattern` at or after the offset, else Nope.
@@ -269,16 +299,17 @@ module Bytes:
 
   position' :: ∀π. Byte_Pattern π |- Bytes -> Int -> π -> Perhaps Int :=
     λbytes offset pattern.
-      find_bytes pattern bytes offset
+      deconstruct find_bytes pattern bytes offset into
+        This (start, _) -> This start
+      | Nope -> Nope
 
   (* Split at the first match: (before, after the match). Nope if absent. Allocates
      two sub-views, so prefer `position'` in a loop that already tracks an offset. *)
-  split_once :: ∀π. Byte_Pattern π |- Bytes -> π -> Perhaps (Bytes, Bytes) :=
-    λbytes pattern.
-      deconstruct position bytes pattern into
-        This i ->
-          let length = Bytes.length bytes in
-          This (slice bytes 0 i, slice bytes (i + 1) (length - i - 1))
+  split_once :: ∀π. Byte_Pattern π |- π -> Bytes -> Perhaps (Bytes, Bytes) :=
+    λpattern bytes.
+      deconstruct find_bytes pattern bytes 0 into
+        This (start, stop) ->
+          This (slice bytes 0 start, skip bytes stop)
       | Nope -> Nope
 
   get_u8     :: Bytes -> Int -> Int := λ(Bytes s) i. raw_get_u8 s i

@@ -2,6 +2,7 @@ module Control.
 module IO.
 module Data.
 module Binary.
+module Bytes.
 module Text.
 module Random.
 module Json.

@@ -1,5 +1,6 @@
 use Stdlib.
 use Stdlib.Binary.
+use Stdlib.Control.Enumerator.
 
 (* Build [10,20,30,40], then exercise the ranged Buffer -> Bytes producers *)
 (* (copy_range: independent; move_range: zero-copy) plus a further zero-copy *)
@@ -36,6 +37,25 @@ sliced_pair :: Result Buffer_Error Bytes -> Text := λr.
         Fault _    -> "out of bounds"
       | Return sub -> display (run_get pair sub)
 
+split_subslice :: Text :=
+  deconstruct Bytes.split_once (Text.to_bytes "😀") (Text.to_bytes "a😀b") into
+    This (prefix, suffix) ->
+      let left = Perhaps.expect "UTF-8 prefix" (Text.from_bytes prefix) in
+      let right = Perhaps.expect "UTF-8 suffix" (Text.from_bytes suffix) in
+      "`left` / `right`"
+  | Nope -> "no split"
+
+render_fields :: Unfold Bytes.Split_Cursor Bytes -> Text -> Text := λparts acc.
+  deconstruct next parts into
+    This (field, rest) ->
+      let text = Perhaps.expect "UTF-8 field" (Text.from_bytes field) in
+      render_fields rest "`acc`[`text`]"
+  | Nope -> acc
+
+split_fields :: Text :=
+  let parts = Bytes.split_every (Text.to_bytes "::") (Text.to_bytes "::a::::") in
+  render_fields parts ""
+
 program :: IO Unit :=
   let* b   = fill in
   let* c   = copy_range b 1 2 in   (* independent [20,30] -> 50 *)
@@ -44,7 +64,9 @@ program :: IO Unit :=
   let* _   = IO.output (buf_pair bad) in
   let* m   = move_range b 0 3 in   (* zero-copy [10,20,30]; resets b *)
   let* _   = IO.output (buf_pair m) in     (* 10 + 20 = 30 *)
-  IO.output (sliced_pair m)                (* slice [1,2) = [20,30] -> 50 *)
+  let* _ = IO.output (sliced_pair m) in   (* slice [1,2) = [20,30] -> 50 *)
+  let* _ = IO.output split_subslice in
+  IO.output split_fields
 
 start :: Int -> Unit := λ_.
   print_endline "##TC"

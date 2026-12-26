@@ -72,8 +72,7 @@ module Ring_Buffer:
    the second Enumerator witness in the stdlib, which is what makes generalising
    consumers from `List` to `Enumerator` worth doing at all. *)
 witness ∀α. Enumerator α (Ring_Buffer α) :=
-  { size_hint := λbuffer. This (Ring_Buffer.length buffer)
-    next := Ring_Buffer.pop
+  { next := Ring_Buffer.pop
   }
 
 (* Folds walk oldest to newest, the order `pop` yields. *)

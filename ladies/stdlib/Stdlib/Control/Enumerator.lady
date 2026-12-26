@@ -1,6 +1,5 @@
 signature Enumerator ::= ∀element enumeration.
-  { size_hint :: enumeration -> Perhaps Int
-    next      :: enumeration -> Perhaps (element, enumeration)
+  { next :: enumeration -> Perhaps (element, enumeration)
   }
 
 (* Any coalgebra as an enumeration: the step function and its seed, packaged into a
@@ -10,15 +9,20 @@ signature Enumerator ::= ∀element enumeration.
    Without it an ad-hoc unfold -- counting down an Int, walking a file offset --
    has no `Enumerator` instance and cannot get one, because there is no type to
    hang the witness on; `Enumerator α Int` would have to mean one particular
-   enumeration of Int, and there isn't a canonical one. Wrapping supplies the type.
+   enumeration of Int, and there isn't a canonical one. Wrapping supplies the type. *)
+Unfold ::= ∀s α. Make_Unfold (s -> Perhaps (α, s)) s
 
-   `size_hint` is `Nope`: a general unfold does not know when it will stop, and
-   running it to find out would consume it. *)
-Unfold ::= ∀α s. Make_Unfold (s -> Perhaps (α, s)) s
+witness ∀s. Functor (Unfold s) :=
+  { fmap := λtransform (Make_Unfold step seed).
+      let mapped = λstate.
+        deconstruct step state into
+          Nope -> Nope
+        | This (element, rest) -> This (transform element, rest)
+      in Make_Unfold mapped seed
+  }
 
-witness ∀α s. Enumerator α (Unfold α s) :=
-  { size_hint := λ_. Nope
-    next := λ(Make_Unfold step seed).
+witness ∀α s. Enumerator α (Unfold s α) :=
+  { next := λ(Make_Unfold step seed).
       deconstruct step seed into
         Nope -> Nope
       | This (element, next_seed) -> This (element, Make_Unfold step next_seed)
@@ -30,21 +34,13 @@ Indexed_Enumerator ::= ∀α enumeration.
 Direction ::= Increasing | Decreasing
 
 module Enumerator:
+  unfold :: ∀α s. (s -> Perhaps (α, s)) -> s -> Unfold s α := Make_Unfold
+
+  map :: ∀α β s. Enumerator α s |- (α -> β) -> s -> Unfold s β := λtransform source.
+    fmap transform (unfold next source)
+
   with_index_sized :: ∀α enumeration. Enumerator α enumeration |- Int -> enumeration -> Indexed_Enumerator α enumeration :=
     λsize enumeration. Make_Indexed_Enumerator Increasing enumeration 0 size
-
-  with_index :: ∀α enumeration. Enumerator α enumeration |- enumeration -> Indexed_Enumerator α enumeration := λenumeration.
-    let compute_size = λsize xs.
-      deconstruct next xs into
-        This (_, xs') -> compute_size (1 + size) xs'
-      | Nope -> size
-    in
-
-    let size =
-      deconstruct size_hint enumeration into
-        This hinted -> hinted
-      | Nope -> compute_size 0 enumeration
-    in with_index_sized size enumeration
 
 module Indexed_Enumerator:
   size :: ∀α enumeration. Indexed_Enumerator α enumeration -> Int :=
@@ -70,8 +66,7 @@ module Indexed_Enumerator:
           in This ((index, element), Make_Indexed_Enumerator direction enumeration' (offset + 1) size)
 
 witness ∀α enumeration. Enumerator α enumeration |- Enumerator (Int, α) (Indexed_Enumerator α enumeration) :=
-  { size_hint := λenumerator. This (Indexed_Enumerator.size enumerator)
-    next := Indexed_Enumerator.advance
+  { next := Indexed_Enumerator.advance
   }
 
 (* A monadic left fold over an enumeration: `fold_left` whose step computes in a

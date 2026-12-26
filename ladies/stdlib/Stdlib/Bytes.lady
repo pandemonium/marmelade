@@ -1,0 +1,18 @@
+use Stdlib.Control.Enumerator.
+use Stdlib.Data.Perhaps.
+
+opaque Split_Cursor ::= At Int | Done
+
+(* Split lazily, preserving empty fields and yielding the final field once. *)
+split_every :: ∀p. Byte_Pattern p |- p -> Bytes -> Unfold Split_Cursor Bytes :=
+  λpattern bytes.
+    let step = λcursor.
+      deconstruct cursor into
+        Done -> Nope
+      | At offset ->
+          let matched =
+            let* start, stop = find_bytes pattern bytes offset in
+            This (Bytes.slice bytes offset (start - offset), At stop)
+          in
+          This (Perhaps.or_default (λ_. (Bytes.skip bytes offset, Done)) matched)
+    in Enumerator.unfold step (At 0)
