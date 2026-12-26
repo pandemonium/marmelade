@@ -1073,7 +1073,9 @@ pub enum Segment<A, Id> {
 #[derive(Debug, Clone)]
 pub struct TypeAscription<A, Id> {
     pub ascribed_tree: Tree<A, Id>,
-    pub type_signature: TypeSignature<A, QualifiedName>,
+    /// Boxed because it would otherwise set the size of every `Expr`, and with it
+    /// the stack frame of every pass that recurses over them.
+    pub type_signature: Box<TypeSignature<A, QualifiedName>>,
 }
 
 #[derive(Debug, Clone)]

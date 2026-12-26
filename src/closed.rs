@@ -199,7 +199,8 @@ impl CaptureLayout {
 #[derive(Debug, Clone)]
 pub struct CaptureInfo {
     pub type_info: TypeInfo,
-    pub layout: Option<CaptureLayout>,
+    /// Only lambdas have one, so it does not take up room in every other node.
+    pub layout: Option<Box<CaptureLayout>>,
 }
 
 impl CaptureInfo {
@@ -253,340 +254,339 @@ impl TypeInfo {
     fn with_capture_layout(self, layout: CaptureLayout) -> CaptureInfo {
         CaptureInfo {
             type_info: self,
-            layout: Some(layout),
+            layout: Some(Box::new(layout)),
         }
     }
 }
 
-impl phase::Pattern<Types> {
-    fn rewrite_tree(
-        self,
-        lambda_level: LexicalLevel,
-        is_recursive: bool,
-        capture_map: &mut CaptureLayout,
-    ) -> phase::Pattern<Closed> {
-        match self {
-            Pattern::Coproduct(
-                ti,
-                ConstructorPattern {
-                    constructor: namer::Identifier::Free(name),
-                    arguments,
-                },
-            ) => Pattern::Coproduct(
-                ti.empty_capture(),
-                ConstructorPattern {
-                    constructor: Identifier::Global(name),
-                    arguments: arguments
-                        .into_iter()
-                        .map(|e| e.rewrite_tree(lambda_level, is_recursive, capture_map))
-                        .collect(),
-                },
-            ),
-
-            Pattern::Tuple(ti, the) => Pattern::Tuple(
-                ti.empty_capture(),
-                TuplePattern {
-                    elements: the
-                        .elements
-                        .into_iter()
-                        .map(|e| e.rewrite_tree(lambda_level, is_recursive, capture_map))
-                        .collect(),
-                },
-            ),
-
-            Pattern::Struct(ti, the) => Pattern::Struct(
-                ti.empty_capture(),
-                StructPattern {
-                    fields: the
-                        .fields
-                        .into_iter()
-                        .map(|(at, label, e)| {
-                            (
-                                at.empty_capture(),
-                                label,
-                                e.rewrite_tree(lambda_level, is_recursive, capture_map),
-                            )
-                        })
-                        .collect(),
-                },
-            ),
-
-            Pattern::Literally(ti, the) => Pattern::Literally(ti.empty_capture(), the),
-
-            Pattern::Bind(ti, namer::Identifier::Bound(binding_level)) => Pattern::Bind(
-                ti.empty_capture(),
-                Identifier::Local(
-                    LexicalLevel(binding_level).local_slot(lambda_level, is_recursive),
-                ),
-            ),
-
-            otherwise => panic!("illegal AST {otherwise:?}"),
-        }
-    }
+/// The function whose body is being closed: where its binders start, and what it
+/// has captured so far.
+struct Frame<'a> {
+    level: LexicalLevel,
+    is_recursive: bool,
+    layout: &'a mut CaptureLayout,
 }
 
 impl phase::Expr<Types> {
     pub fn close_closures(self) -> Expr {
         // really: map self name to Global before closing the tree
-        self.rewrite_tree(LexicalLevel(0), false, &mut CaptureLayout::default())
+        Frame {
+            level: LexicalLevel(0),
+            is_recursive: false,
+            layout: &mut CaptureLayout::default(),
+        }
+        .close(&self)
     }
+}
 
-    fn go(
-        tree: ast::Tree<TypeInfo, namer::Identifier>,
-        lambda_level: LexicalLevel,
-        is_recursive: bool,
-        capture_map: &mut CaptureLayout,
-    ) -> Tree<Identifier> {
-        let owned = Rc::unwrap_or_clone(tree);
-        Rc::new(owned.rewrite_tree(lambda_level, is_recursive, capture_map))
-    }
-
-    fn rewrite_tree(
-        self,
-        lambda_level: LexicalLevel,
-        is_recursive: bool,
-        layout: &mut CaptureLayout,
-    ) -> Expr {
-        match self {
-            Self::Variable(ti, namer::Identifier::Bound(level)) => {
-                let id =
-                    layout.resolve(lambda_level, LexicalLevel(level), is_recursive, ti.clone());
-                Expr::Variable(ti.empty_capture(), id)
-            }
-
-            Self::Variable(ti, namer::Identifier::Free(name)) => {
-                Expr::Variable(ti.empty_capture(), Identifier::Global(name))
-            }
-
-            Self::InvokeBridge(ti, the) => Expr::InvokeBridge(ti.empty_capture(), the),
-
-            Self::Constant(ti, the) => Expr::Constant(ti.empty_capture(), the),
-
-            Self::RecursiveLambda(
-                ti,
-                SelfReferential {
-                    own_name: namer::Identifier::Bound(own_name),
-                    lambda,
-                },
-            ) => {
-                let mut inner_layout = CaptureLayout::default();
-                let lambda = Lambda {
-                    // self is SelfRef (not a local), so the parameter is Local(0).
-                    parameter: Identifier::Local(LexicalLevel(0)),
-                    body: Self::go(lambda.body, LexicalLevel(own_name), true, &mut inner_layout)
-                        .into(),
-                };
-                inner_layout.resolve_sources(lambda_level, is_recursive, layout);
-
-                Expr::RecursiveLambda(
-                    ti.with_capture_layout(inner_layout),
-                    SelfReferential {
-                        own_name: Identifier::SelfRef,
-                        lambda,
-                    },
-                )
-            }
-
-            Self::Lambda(
-                ti,
-                Lambda {
-                    parameter: namer::Identifier::Bound(param_level),
-                    body,
-                },
-            ) => {
-                let mut inner_layout = CaptureLayout::default();
-                let lambda = Lambda {
-                    // No self-reference in a plain lambda; the parameter is Local(0).
-                    parameter: Identifier::Local(LexicalLevel(0)),
-                    body: Self::go(body, LexicalLevel(param_level), false, &mut inner_layout),
-                };
-                inner_layout.resolve_sources(lambda_level, is_recursive, layout);
-                Expr::Lambda(ti.with_capture_layout(inner_layout), lambda)
-            }
-
-            Self::Apply(ti, the) => Expr::Apply(
-                ti.empty_capture(),
+/// `close` recurses once per level of the program, so what it keeps on the stack is
+/// multiplied by how deep the program is. It therefore only borrows the tree, and
+/// each kind of node with parts of its own is closed in a method of its own: in one
+/// large `match`, every level pays for the locals of every arm.
+impl Frame<'_> {
+    fn close(&mut self, tree: &phase::Expr<Types>) -> Expr {
+        let info = tree.annotation().clone().empty_capture();
+        match tree {
+            ast::Expr::Variable(ti, id) => Expr::Variable(info, self.close_variable(ti, id)),
+            ast::Expr::InvokeBridge(_, the) => Expr::InvokeBridge(info, the.clone()),
+            ast::Expr::Constant(_, the) => Expr::Constant(info, the.clone()),
+            ast::Expr::RecursiveLambda(ti, the) => self.close_recursive_lambda(ti, the),
+            ast::Expr::Lambda(ti, the) => self.close_lambda(ti, the),
+            ast::Expr::Apply(_, the) => Expr::Apply(
+                info,
                 Apply {
-                    function: Self::go(the.function, lambda_level, is_recursive, layout),
-                    argument: Self::go(the.argument, lambda_level, is_recursive, layout),
+                    function: self.close_tree(&the.function),
+                    argument: self.close_tree(&the.argument),
                 },
             ),
-
-            Self::Let(
-                ti,
-                ast::Binding {
-                    binder: namer::Identifier::Bound(binder_level),
-                    operator,
-                    bound,
-                    body,
-                },
-            ) => Expr::Let(
-                ti.empty_capture(),
-                Binding {
-                    binder: Identifier::Local(
-                        LexicalLevel(binder_level).local_slot(lambda_level, is_recursive),
-                    ),
-                    operator,
-                    bound: Self::go(bound, lambda_level, is_recursive, layout),
-                    body: Self::go(body, lambda_level, is_recursive, layout),
-                },
-            ),
-
-            Self::Tuple(ti, the) => Expr::Tuple(
-                ti.empty_capture(),
+            ast::Expr::Let(_, the) => Expr::Let(info, self.close_binding(the)),
+            ast::Expr::Tuple(_, the) => Expr::Tuple(
+                info,
                 Tuple {
-                    elements: the
-                        .elements
-                        .into_iter()
-                        .map(|e| Self::go(e, lambda_level, is_recursive, layout))
+                    elements: self.close_trees(&the.elements),
+                },
+            ),
+            ast::Expr::Record(_, the) => Expr::Record(info, self.close_record(the)),
+            ast::Expr::RecordUpdate(_, the) => {
+                Expr::RecordUpdate(info, self.close_record_update(the))
+            }
+            ast::Expr::Inject(_, the) => Expr::Inject(
+                info,
+                Injection {
+                    constructor: the.constructor.clone(),
+                    arguments: self.close_trees(&the.arguments),
+                },
+            ),
+            ast::Expr::Array(_, the) => Expr::Array(
+                info,
+                Array {
+                    elements: self.close_trees(&the.elements),
+                },
+            ),
+            ast::Expr::Project(_, the) => Expr::Project(
+                info,
+                Projection {
+                    base: self.close_tree(&the.base),
+                    select: the.select.clone(),
+                },
+            ),
+            ast::Expr::Sequence(_, the) => Expr::Sequence(
+                info,
+                Sequence {
+                    this: self.close_tree(&the.this),
+                    and_then: self.close_tree(&the.and_then),
+                },
+            ),
+            ast::Expr::Deconstruct(_, the) => Expr::Deconstruct(info, self.close_deconstruct(the)),
+            ast::Expr::If(_, the) => Expr::If(
+                info,
+                IfThenElse {
+                    predicate: self.close_tree(&the.predicate),
+                    consequent: self.close_tree(&the.consequent),
+                    alternate: self.close_tree(&the.alternate),
+                },
+            ),
+            ast::Expr::Interpolate(_, the) => Expr::Interpolate(info, self.close_interpolate(the)),
+            ast::Expr::Ascription(_, the) => Expr::Ascription(info, self.close_ascription(the)),
+            ast::Expr::MakeClosure(..) => panic!("Bad medicin {tree:?}"),
+        }
+    }
+
+    fn close_tree(&mut self, tree: &ast::Tree<TypeInfo, namer::Identifier>) -> Tree<Identifier> {
+        Rc::new(self.close(tree))
+    }
+
+    fn close_trees(
+        &mut self,
+        trees: &[ast::Tree<TypeInfo, namer::Identifier>],
+    ) -> Vec<Tree<Identifier>> {
+        trees.iter().map(|tree| self.close_tree(tree)).collect()
+    }
+
+    fn close_variable(&mut self, ti: &TypeInfo, id: &namer::Identifier) -> Identifier {
+        match id {
+            namer::Identifier::Bound(level) => self.layout.resolve(
+                self.level,
+                LexicalLevel(*level),
+                self.is_recursive,
+                ti.clone(),
+            ),
+            namer::Identifier::Free(name) => Identifier::Global(name.clone()),
+        }
+    }
+
+    /// Close the body of a function nested in this one, whose binders start at
+    /// `level`. What it captures from further out, this function captures too.
+    fn close_body(
+        &mut self,
+        level: &namer::Identifier,
+        is_recursive: bool,
+        body: &ast::Tree<TypeInfo, namer::Identifier>,
+    ) -> (Lambda<CaptureInfo, Identifier>, CaptureLayout) {
+        let mut layout = CaptureLayout::default();
+        let lambda = Lambda {
+            // A self-reference is `SelfRef`, not a local, so the parameter is
+            // `Local(0)` in a recursive function as in any other.
+            parameter: Identifier::Local(LexicalLevel(0)),
+            body: Frame {
+                level: bound_level(level),
+                is_recursive,
+                layout: &mut layout,
+            }
+            .close_tree(body),
+        };
+        layout.resolve_sources(self.level, self.is_recursive, self.layout);
+        (lambda, layout)
+    }
+
+    fn close_recursive_lambda(
+        &mut self,
+        ti: &TypeInfo,
+        the: &ast::SelfReferential<TypeInfo, namer::Identifier>,
+    ) -> Expr {
+        let (lambda, layout) = self.close_body(&the.own_name, true, &the.lambda.body);
+        Expr::RecursiveLambda(
+            ti.clone().with_capture_layout(layout),
+            SelfReferential {
+                own_name: Identifier::SelfRef,
+                lambda,
+            },
+        )
+    }
+
+    fn close_lambda(
+        &mut self,
+        ti: &TypeInfo,
+        the: &ast::Lambda<TypeInfo, namer::Identifier>,
+    ) -> Expr {
+        let (lambda, layout) = self.close_body(&the.parameter, false, &the.body);
+        Expr::Lambda(ti.clone().with_capture_layout(layout), lambda)
+    }
+
+    fn close_binder(&self, binder: &namer::Identifier) -> Identifier {
+        Identifier::Local(bound_level(binder).local_slot(self.level, self.is_recursive))
+    }
+
+    fn close_binding(
+        &mut self,
+        the: &ast::Binding<TypeInfo, namer::Identifier>,
+    ) -> Binding<CaptureInfo, Identifier> {
+        Binding {
+            binder: self.close_binder(&the.binder),
+            operator: the.operator,
+            bound: self.close_tree(&the.bound),
+            body: self.close_tree(&the.body),
+        }
+    }
+
+    fn close_record(
+        &mut self,
+        the: &ast::Record<TypeInfo, namer::Identifier>,
+    ) -> Record<CaptureInfo, Identifier> {
+        Record {
+            fields: the
+                .fields
+                .iter()
+                .map(|(at, label, value)| {
+                    (
+                        at.clone().empty_capture(),
+                        label.clone(),
+                        self.close_tree(value),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn close_record_update(
+        &mut self,
+        the: &ast::RecordUpdate<TypeInfo, namer::Identifier>,
+    ) -> ast::RecordUpdate<CaptureInfo, Identifier> {
+        ast::RecordUpdate {
+            base: self.close_tree(&the.base),
+            fields: the
+                .fields
+                .iter()
+                .map(|field| ast::RecordUpdateField {
+                    path: field.path.clone(),
+                    path_at: field
+                        .path_at
+                        .iter()
+                        .map(|at| at.clone().empty_capture())
+                        .collect(),
+                    indices: field.indices.clone(),
+                    arities: field.arities.clone(),
+                    value: self.close_tree(&field.value),
+                })
+                .collect(),
+            field_order: the.field_order.clone(),
+        }
+    }
+
+    fn close_deconstruct(
+        &mut self,
+        the: &ast::Deconstruct<TypeInfo, namer::Identifier>,
+    ) -> Deconstruct<CaptureInfo, Identifier> {
+        Deconstruct {
+            scrutinee: self.close_tree(&the.scrutinee),
+            match_clauses: the
+                .match_clauses
+                .iter()
+                .map(|clause| MatchClause {
+                    pattern: self.close_pattern(&clause.pattern),
+                    consequent: self.close_tree(&clause.consequent),
+                })
+                .collect(),
+        }
+    }
+
+    fn close_interpolate(
+        &mut self,
+        ast::Interpolate(segments): &ast::Interpolate<TypeInfo, namer::Identifier>,
+    ) -> ast::Interpolate<CaptureInfo, Identifier> {
+        ast::Interpolate(
+            segments
+                .iter()
+                .map(|segment| match segment {
+                    ast::Segment::Literal(ti, literal) => {
+                        Segment::Literal(ti.clone().empty_capture(), literal.clone())
+                    }
+                    ast::Segment::Expression(tree) => Segment::Expression(self.close_tree(tree)),
+                })
+                .collect(),
+        )
+    }
+
+    fn close_ascription(
+        &mut self,
+        the: &ast::TypeAscription<TypeInfo, namer::Identifier>,
+    ) -> TypeAscription<CaptureInfo, Identifier> {
+        TypeAscription {
+            ascribed_tree: self.close_tree(&the.ascribed_tree),
+            type_signature: the
+                .type_signature
+                .map_annotation(&|ti| ti.clone().empty_capture())
+                .into(),
+        }
+    }
+
+    fn close_pattern(&self, pattern: &phase::Pattern<Types>) -> phase::Pattern<Closed> {
+        match pattern {
+            Pattern::Coproduct(ti, the) => Pattern::Coproduct(
+                ti.clone().empty_capture(),
+                ConstructorPattern {
+                    constructor: match &the.constructor {
+                        namer::Identifier::Free(name) => Identifier::Global(name.clone()),
+                        otherwise => panic!("illegal constructor {otherwise:?}"),
+                    },
+                    arguments: the
+                        .arguments
+                        .iter()
+                        .map(|p| self.close_pattern(p))
                         .collect(),
                 },
             ),
 
-            Self::Record(ti, the) => Expr::Record(
-                ti.empty_capture(),
-                Record {
+            Pattern::Tuple(ti, the) => Pattern::Tuple(
+                ti.clone().empty_capture(),
+                TuplePattern {
+                    elements: the.elements.iter().map(|p| self.close_pattern(p)).collect(),
+                },
+            ),
+
+            Pattern::Struct(ti, the) => Pattern::Struct(
+                ti.clone().empty_capture(),
+                StructPattern {
                     fields: the
                         .fields
-                        .into_iter()
-                        .map(|(at, label, e)| {
+                        .iter()
+                        .map(|(at, label, p)| {
                             (
-                                at.empty_capture(),
-                                label,
-                                Self::go(e, lambda_level, is_recursive, layout),
+                                at.clone().empty_capture(),
+                                label.clone(),
+                                self.close_pattern(p),
                             )
                         })
                         .collect(),
                 },
             ),
 
-            Self::RecordUpdate(ti, the) => Expr::RecordUpdate(
-                ti.empty_capture(),
-                ast::RecordUpdate {
-                    base: Self::go(the.base, lambda_level, is_recursive, layout),
-                    fields: the
-                        .fields
-                        .into_iter()
-                        .map(|field| ast::RecordUpdateField {
-                            path: field.path,
-                            path_at: field
-                                .path_at
-                                .into_iter()
-                                .map(TypeInfo::empty_capture)
-                                .collect(),
-                            indices: field.indices,
-                            arities: field.arities,
-                            value: Self::go(field.value, lambda_level, is_recursive, layout),
-                        })
-                        .collect(),
-                    field_order: the.field_order,
-                },
-            ),
+            Pattern::Literally(ti, the) => {
+                Pattern::Literally(ti.clone().empty_capture(), the.clone())
+            }
 
-            Self::Inject(ti, the) => Expr::Inject(
-                ti.empty_capture(),
-                Injection {
-                    constructor: the.constructor,
-                    arguments: the
-                        .arguments
-                        .into_iter()
-                        .map(|e| Self::go(e, lambda_level, is_recursive, layout))
-                        .collect(),
-                },
-            ),
-
-            Self::Array(ti, the) => Expr::Array(
-                ti.empty_capture(),
-                Array {
-                    elements: the
-                        .elements
-                        .into_iter()
-                        .map(|e| Self::go(e, lambda_level, is_recursive, layout))
-                        .collect(),
-                },
-            ),
-
-            Self::Project(ti, the) => Expr::Project(
-                ti.empty_capture(),
-                Projection {
-                    base: Self::go(the.base, lambda_level, is_recursive, layout),
-                    select: the.select,
-                },
-            ),
-
-            Self::Sequence(ti, the) => Expr::Sequence(
-                ti.empty_capture(),
-                Sequence {
-                    this: Self::go(the.this, lambda_level, is_recursive, layout),
-                    and_then: Self::go(the.and_then, lambda_level, is_recursive, layout),
-                },
-            ),
-
-            Self::Deconstruct(ti, the) => Expr::Deconstruct(
-                ti.empty_capture(),
-                Deconstruct {
-                    scrutinee: Self::go(the.scrutinee, lambda_level, is_recursive, layout),
-                    match_clauses: the
-                        .match_clauses
-                        .into_iter()
-                        .map(|clause| MatchClause {
-                            pattern: clause.pattern.rewrite_tree(
-                                lambda_level,
-                                is_recursive,
-                                layout,
-                            ),
-                            consequent: Self::go(
-                                clause.consequent,
-                                lambda_level,
-                                is_recursive,
-                                layout,
-                            ),
-                        })
-                        .collect(),
-                },
-            ),
-
-            Self::If(ti, the) => Expr::If(
-                ti.empty_capture(),
-                IfThenElse {
-                    predicate: Self::go(the.predicate, lambda_level, is_recursive, layout),
-                    consequent: Self::go(the.consequent, lambda_level, is_recursive, layout),
-                    alternate: Self::go(the.alternate, lambda_level, is_recursive, layout),
-                },
-            ),
-
-            Self::Interpolate(ti, ast::Interpolate(segments)) => Expr::Interpolate(
-                ti.empty_capture(),
-                ast::Interpolate(
-                    segments
-                        .into_iter()
-                        .map(|s| match s {
-                            ast::Segment::Literal(ti, literal) => {
-                                Segment::Literal(ti.empty_capture(), literal)
-                            }
-                            ast::Segment::Expression(expr) => Segment::Expression(Self::go(
-                                expr,
-                                lambda_level,
-                                is_recursive,
-                                layout,
-                            )),
-                        })
-                        .collect(),
-                ),
-            ),
-
-            Self::Ascription(ti, the) => Expr::Ascription(
-                ti.empty_capture(),
-                TypeAscription {
-                    ascribed_tree: Self::go(the.ascribed_tree, lambda_level, is_recursive, layout),
-                    type_signature: the
-                        .type_signature
-                        .map_annotation(&|ti| ti.clone().empty_capture()),
-                },
-            ),
-
-            otherwise => panic!("Bad medicin {otherwise:?}"),
+            Pattern::Bind(ti, binder) => {
+                Pattern::Bind(ti.clone().empty_capture(), self.close_binder(binder))
+            }
         }
+    }
+}
+
+/// The level a binder was given by name resolution, which leaves none of them free.
+fn bound_level(binder: &namer::Identifier) -> LexicalLevel {
+    match binder {
+        namer::Identifier::Bound(level) => LexicalLevel(*level),
+        namer::Identifier::Free(name) => panic!("a binder is not a global: {name}"),
     }
 }
 

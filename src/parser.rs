@@ -2647,7 +2647,7 @@ impl<'a> Parser<'a> {
                         *lhs.parse_info(),
                         TypeAscription {
                             ascribed_tree: lhs.into(),
-                            type_signature,
+                            type_signature: type_signature.into(),
                         },
                     ))
                 }

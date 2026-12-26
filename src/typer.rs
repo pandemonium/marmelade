@@ -248,9 +248,9 @@ impl phase::SymbolTable<Types> {
     pub fn stamp_enclosing_terms(mut self) -> Self {
         for symbol in self.symbols.values_mut() {
             if let namer::Symbol::Term(term) = symbol
-                && term.body.annotation().enclosing_term.as_ref() != Some(&term.name)
+                && term.body.annotation().enclosing_term.as_deref() != Some(&term.name)
             {
-                let owner = term.name.clone();
+                let owner = Rc::new(term.name.clone());
                 term.body = term.body.map_annotation(&|info| {
                     let mut info = info.clone();
                     info.enclosing_term = Some(owner.clone());
@@ -1586,7 +1586,7 @@ impl phase::SymbolTable<Named> {
                                 },
                             )
                             .into(),
-                            type_signature: type_signature.clone(),
+                            type_signature: type_signature.clone().into(),
                         },
                     );
 
@@ -3163,7 +3163,8 @@ pub struct TypeInfo {
     pub inferred_type: Type,
     /// Surface declaration containing this expression. Stamped after elaboration so
     /// diagnostics survive simplification, closure conversion, and lambda lifting.
-    pub enclosing_term: Option<QualifiedName>,
+    /// Shared: every node of a declaration names the same one.
+    pub enclosing_term: Option<Rc<QualifiedName>>,
 }
 
 impl TypeInfo {
@@ -6276,11 +6277,14 @@ impl TypingContext {
                 tree.type_info().clone(),
                 TypeAscription {
                     ascribed_tree: tree.into(),
-                    type_signature: ascription.type_signature.map_annotation(&|pi| TypeInfo {
-                        parse_info: *pi,
-                        inferred_type: ascribed_type.underlying.clone(),
-                        enclosing_term: None,
-                    }),
+                    type_signature: ascription
+                        .type_signature
+                        .map_annotation(&|pi| TypeInfo {
+                            parse_info: *pi,
+                            inferred_type: ascribed_type.underlying.clone(),
+                            enclosing_term: None,
+                        })
+                        .into(),
                 },
             ),
         ))

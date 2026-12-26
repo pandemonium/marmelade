@@ -782,12 +782,12 @@ impl Index {
             // stamped after elaboration, and a call hierarchy is that read the other
             // way round.
             if let Some(caller) = &info.enclosing_term
-                && caller != target
+                && caller.as_ref() != target
             {
                 self.callers
                     .entry(target.clone())
                     .or_default()
-                    .push((caller.clone(), place.clone()));
+                    .push((caller.as_ref().clone(), place.clone()));
             }
         }
 

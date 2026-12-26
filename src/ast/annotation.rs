@@ -332,7 +332,7 @@ where
     {
         TypeAscription {
             ascribed_tree: self.ascribed_tree.map_annotation(f),
-            type_signature: self.type_signature.map_annotation(f),
+            type_signature: self.type_signature.map_annotation(f).into(),
         }
     }
 }

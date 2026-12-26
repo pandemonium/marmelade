@@ -2365,7 +2365,8 @@ impl phase::TypeAscription<Desugared> {
                     .collect::<Naming<_>>()?,
                 body: body.resolve_names(symbols, ParseInfo::default(), semantic_scope)?,
                 phase,
-            },
+            }
+            .into(),
         })
     }
 }
@@ -2608,7 +2609,7 @@ impl phase::SymbolTable<Desugared> {
                                 .body
                                 .resolve_names(self, &symbol.name.module)?
                                 .into(),
-                            type_signature,
+                            type_signature: type_signature.into(),
                         },
                     ),
                 }

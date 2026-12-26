@@ -206,7 +206,11 @@ impl closed::SymbolTable {
                     return None; // recursion knot -> keep the whole sum boxed
                 }
                 let width = self.type_expr_width(field, on_path);
-                sums.push((width > 1).then(|| self.inlined_sum_field(field, on_path)).flatten());
+                sums.push(
+                    (width > 1)
+                        .then(|| self.inlined_sum_field(field, on_path))
+                        .flatten(),
+                );
                 widths.push(width);
             }
             variant_widths.push(widths);
@@ -684,7 +688,7 @@ fn synthesize_workers(
         let levels = inner
             .capture_info
             .layout
-            .as_ref()
+            .as_deref()
             .map(closed::CaptureLayout::captured_levels)
             .unwrap_or(&[]);
 
