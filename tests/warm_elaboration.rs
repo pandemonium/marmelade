@@ -42,8 +42,13 @@ fn rendered(symbols: &lukas::phase::SymbolTable<lukas::typer::Types>) -> BTreeMa
 /// run it reused. Two elaborations agree if they differ only by a *consistent*
 /// renaming: number the ids by first appearance, per counter, and any real
 /// disagreement still shows.
+///
+/// The two counters are independent, so a type variable and a confinement can hold
+/// the same number without having anything to do with each other. Which ones do
+/// depends on what else the process has checked, so they must be kept apart.
 fn canonical(rendered: &str) -> String {
     const VARIABLE: &str = "Variable(";
+    const META: &str = "Meta";
     const CONFINEMENTS: &str = "confinement_quantifiers: {";
 
     let mut canonical = String::with_capacity(rendered.len());
@@ -52,7 +57,10 @@ fn canonical(rendered: &str) -> String {
 
     loop {
         let next_marker = [
-            rest.find(VARIABLE).map(|at| (at, 'v', VARIABLE.len())),
+            rest.find(VARIABLE).map(|at| {
+                let counter = if rest[..at].ends_with(META) { 't' } else { 'c' };
+                (at, counter, VARIABLE.len())
+            }),
             rest.find(CONFINEMENTS)
                 .map(|at| (at, 'c', CONFINEMENTS.len())),
         ]
@@ -63,6 +71,7 @@ fn canonical(rendered: &str) -> String {
         let Some((at, counter, marker)) = next_marker else {
             break;
         };
+        let is_set = rest[at..].starts_with(CONFINEMENTS);
         canonical.push_str(&rest[..at + marker]);
         rest = &rest[at + marker..];
 
@@ -76,7 +85,7 @@ fn canonical(rendered: &str) -> String {
                 rest = &rest[digits..];
             }
             match rest.strip_prefix(", ") {
-                Some(remaining) if counter == 'c' => {
+                Some(remaining) if is_set => {
                     canonical.push_str(", ");
                     rest = remaining;
                 }
@@ -87,6 +96,16 @@ fn canonical(rendered: &str) -> String {
 
     canonical.push_str(rest);
     canonical
+}
+
+#[test]
+fn a_type_variable_and_a_confinement_with_the_same_number_are_different() {
+    let apart = "MetaVariable(7, Star(Variable(3))) confinement_quantifiers: {3, 4}";
+    let coinciding = "MetaVariable(7, Star(Variable(7))) confinement_quantifiers: {7, 8}";
+    assert_eq!(canonical(apart), canonical(coinciding));
+
+    let disagreeing = "MetaVariable(7, Star(Variable(3))) confinement_quantifiers: {4, 3}";
+    assert_ne!(canonical(apart), canonical(disagreeing));
 }
 
 /// Check `source` twice, the second time reusing the first's library elaboration.
