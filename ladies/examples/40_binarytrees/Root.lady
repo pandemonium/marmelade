@@ -1,0 +1,43 @@
+Tree ::= Nil | Node Tree Tree
+
+min_depth :: Int := 4
+
+make :: Int -> Tree := λdepth.
+  if depth = 0 then Node Nil Nil
+  else
+    let child_depth = depth - 1 in
+    Node (make child_depth) (make child_depth)
+
+check :: Tree -> Int := λtree.
+  deconstruct tree into
+    Nil -> 0
+  | Node left right -> 1 + check left + check right
+
+power_of_two :: Int -> Int := λexponent.
+  if exponent = 0 then 1 else 2 * power_of_two (exponent - 1)
+
+sum_trees :: Int -> Int -> Int -> Int := λdepth remaining total.
+  if remaining = 0 then total
+  else sum_trees depth (remaining - 1) (total + check (make depth))
+
+report :: Text -> Int -> Int -> Unit := λlabel depth count.
+  print_endline "`label` of depth `depth`\t check: `count`"
+
+report_depths :: Int -> Int -> Unit := λdepth max_depth.
+  if depth > max_depth then ()
+  else
+    let iterations = power_of_two (max_depth - depth + min_depth) in
+    report "`iterations`\t trees" depth (sum_trees depth iterations 0)
+    report_depths (depth + 2) max_depth
+
+benchmark :: Int -> Unit := λrequested_depth.
+  let max_depth = max (min_depth + 2) requested_depth in
+  let stretch_depth = max_depth + 1 in
+  report "stretch tree" stretch_depth (check (make stretch_depth))
+  let long_lived_tree = make max_depth in
+  report_depths min_depth max_depth
+  report "long lived tree" max_depth (check long_lived_tree)
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  benchmark 21

@@ -12,6 +12,9 @@ cargo run -q --bin lukas -- --library ladies/stdlib --source ladies/examples/09_
 
 Or the whole gallery: `./ladies/examples/run.sh`.
 
+For an interactive arbitrary-precision example, see the native
+[`humongous_primes`](../interactive/humongous_primes/) prime finder.
+
 ## Core language
 
 | # | Folder | Concept | Output |
@@ -59,6 +62,13 @@ Or the whole gallery: `./ladies/examples/run.sh`.
 | 25 | `error_handling` | a `Result` type with custom errors and chaining | `42` / `error: divide by zero` |
 | 26 | `expression_evaluator` | a tiny interpreter: recursive ADT + pattern matching | `30` |
 | 27 | `binding_operators` | idiom syntax: `let*` (monadic `bind`) and `let+` (applicative `fmap`) sugar | `30` / `stopped` / `42` |
+| 39 | `binary_trees` | strict allocation and traversal of recursive trees, including a tree kept live across the allocation loop | `8388607` / `65011712` / … / `4194303` |
+| 40 | `binarytrees` | the Benchmarks Game *binary-trees* program: payload-free nodes, one allocation each, built and walked in the spec's four phases | `8388607` / `65011712` / … / `4194303` |
+| 41 | `triangular_sweep` | plain, higher-order and tail recursion combined into a small arithmetic workload | `510050` |
+
+The binary trees examples run at depth 21, the size the Benchmarks Game uses to
+measure performance. Lower the argument to `benchmark` in `39_binary_trees/Root.lady`
+or `40_binarytrees/Root.lady` for a quicker run.
 
 ## Notes on layout (learned building these)
 

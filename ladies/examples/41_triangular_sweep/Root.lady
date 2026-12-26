@@ -1,0 +1,20 @@
+(* Recursion three ways: a plain self-recursive function, one that also takes a
+   function argument, and a tail-recursive loop that carries its latest result. *)
+
+(* 1 + 2 + ... + n *)
+triangular :: Int -> Int := λn.
+  if n <= 0 then 0 else n + triangular (n - 1)
+
+(* f 1 + f 2 + ... + f n *)
+sweep :: (Int -> Int) -> Int -> Int := λf n.
+  if n <= 0 then 0 else f n + sweep f (n - 1)
+
+(* Runs the same sweep k times and answers the last result. Arguments are strict,
+   so each round's sweep is evaluated before the next round begins. *)
+again :: Int -> Int -> Int := λk last.
+  if k < 1 then last
+  else again (k - 1) (sweep (λx. triangular 100 + x) 100)
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline "`again 10000 0`"   (* 100 * 5050 + 5050 = 510050 *)
