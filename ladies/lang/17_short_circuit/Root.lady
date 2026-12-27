@@ -1,0 +1,32 @@
+use Stdlib.
+
+(* `and` and `or` on Bool run their right side only if the left does not decide. *)
+
+saying :: Text -> Bool -> Bool := λname answer.
+  let _ = print_endline "  ran `name`" in
+  answer
+
+within :: Int -> List Int -> Bool := λlimit numbers.
+  deconstruct numbers into
+    Nil         -> true
+  | Cons n rest -> n < limit and within limit rest
+
+(* the right side would divide by zero *)
+divides :: Int -> Int -> Bool := λd n. not (d = 0) and n % d = 0
+
+(* on Int they are bitwise, and take both sides *)
+mask :: Int -> Int -> Int := λa b. (a and b) or 8
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline "false and: `saying "left" false and saying "right" true`"
+  print_endline "true and: `saying "left" true and saying "right" false`"
+  print_endline "true or: `saying "left" true or saying "right" false`"
+  print_endline "false or: `saying "left" false or saying "right" true`"
+  print_endline "a or b and c: `saying "a" true or saying "b" true and saying "c" true`"
+  print_endline "a and b or c: `saying "a" false and saying "b" true or saying "c" true`"
+  print_endline "xor: `saying "left" true xor saying "right" true`"
+  print_endline "`within 5 (Cons 1 (Cons 9 (Cons 2 Nil)))` `within 5 (Cons 1 (Cons 2 Nil))`"
+  print_endline "`divides 0 6` `divides 3 6` `divides 4 6`"
+  print_endline "`mask 6 3`"
+  if saying "a" false or saying "b" true then print_endline "then" else print_endline "else"

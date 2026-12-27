@@ -533,6 +533,7 @@ impl Compiler {
         // back end to recover them after its own transformations.
         let program =
             crate::profile::time("codegen: panic sites", || program.materialize_panic_sites());
+        let program = crate::profile::time("codegen: short circuit", || program.short_circuit());
 
         {
             if std::env::var("DUMP_C").is_ok() {

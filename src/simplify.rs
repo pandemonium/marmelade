@@ -102,6 +102,17 @@ impl phase::SymbolTable<Types> {
         self
     }
 
+    /// Make `and` and `or` on `Bool` run their right side only when the left does not
+    /// decide the answer. On `Int` they are bitwise and take both sides.
+    pub fn short_circuit(mut self) -> Self {
+        for symbol in self.symbols.values_mut() {
+            if let Symbol::Term(term) = symbol {
+                term.body = term.body.clone().map(&mut short_circuit);
+            }
+        }
+        self
+    }
+
     /// Simplify every term body in place. Types, foreign terms and all the
     /// bookkeeping tables are carried through untouched.
     pub fn simplify(self) -> Self {
@@ -226,6 +237,45 @@ impl phase::SymbolTable<Types> {
             constructor_opacity,
             member_visibility,
         }
+    }
+}
+
+fn short_circuit(expr: Expr<TypeInfo, Identifier>) -> Expr<TypeInfo, Identifier> {
+    match &expr {
+        Expr::Apply(info, outer)
+            if info.inferred_type == Type::Base(BaseType::Bool)
+                && let Expr::Apply(_, inner) = &*outer.function
+                && let Some(name) = global_name(&inner.function) =>
+        {
+            let constant = |answer| Expr::Constant(info.clone(), Literal::Bool(answer)).into();
+            let branches = if *name == QualifiedName::builtin("and") {
+                Some((outer.argument.clone(), constant(false)))
+            } else if *name == QualifiedName::builtin("or") {
+                Some((constant(true), outer.argument.clone()))
+            } else {
+                None
+            };
+            match branches {
+                Some((consequent, alternate)) => Expr::If(
+                    info.clone(),
+                    IfThenElse {
+                        predicate: inner.argument.clone(),
+                        consequent,
+                        alternate,
+                    },
+                ),
+                None => expr,
+            }
+        }
+        _ => expr,
+    }
+}
+
+fn global_name(expr: &Expr<TypeInfo, Identifier>) -> Option<&QualifiedName> {
+    match expr {
+        Expr::Variable(_, Identifier::Free(name)) => Some(name),
+        Expr::InvokeBridge(_, bridge) => Some(&bridge.qualified_name),
+        _ => None,
     }
 }
 

@@ -1,0 +1,24 @@
+  ran left
+false and: false
+  ran left
+  ran right
+true and: false
+  ran left
+true or: true
+  ran left
+  ran right
+false or: true
+  ran a
+a or b and c: true
+  ran a
+  ran c
+a and b or c: true
+  ran left
+  ran right
+xor: false
+false true
+false true false
+10
+  ran a
+  ran b
+then
