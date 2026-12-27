@@ -2,3 +2,7 @@
 name = "marmelade-toolchain"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Marmelade standard library and C runtime, embedded for the `lady` command"

@@ -2,6 +2,7 @@ use Stdlib.Control.State.
 
 LCG ::= LCG Int
 
+(* A linear congruential generator, with the constants from Numerical Recipes. *)
 module LCG:
   from_seed :: Int -> LCG := LCG
 

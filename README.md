@@ -27,6 +27,9 @@ checkout's own instead, and `LADY_LIBRARY` overrides the library anywhere.
 `lady` builds for the machine it runs on. For the other targets, below, use
 `compile-lady.sh`.
 
+Marmelade is available under the [MIT licence](LICENSE). The people whose work it builds
+on are in the [acknowledgements](ACKNOWLEDGEMENTS.md).
+
 ## Native-backend targets and capabilities
 
 Foreign values state the capability they consume at the implementation boundary:

@@ -2,6 +2,12 @@
 name = "marmelade"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Marmelade toolchain: compiler, standard library and language server in one command"
+keywords = ["marmelade", "compiler", "language", "functional"]
+categories = ["compilers", "command-line-utilities"]
 
 [[bin]]
 name = "lady"

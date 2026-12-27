@@ -8436,8 +8436,8 @@ fn parenthesised(witness: &str) -> String {
     }
 }
 
-/// The values this clause matrix does NOT cover -- Maranget's usefulness algorithm,
-/// asking which values the wildcard row would still match.
+/// The values this clause matrix does NOT cover -- Maranget's usefulness algorithm
+/// ("Warnings for Pattern Matching", JFP 2007), asking which values the wildcard row would still match.
 ///
 /// `matrix` is one row per clause, one column per scrutinee component; `columns` are
 /// those components' types. The recursion looks at the first column and does one of two

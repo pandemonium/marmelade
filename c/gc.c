@@ -1198,6 +1198,10 @@ static void gc_reserve(size_t need) {
 }
 
 // ============================ Immix mark-region heap ========================
+// After Blackburn & McKinley, "Immix: A Mark-Region Garbage Collector with Space
+// Efficiency, Fast Collection, and Mutator Performance" (PLDI 2008), without its
+// opportunistic evacuation.
+//
 // 32 KiB blocks divided into 128 B lines. Small/medium objects bump-allocate
 // through a block's free lines; larger objects share the malloc'd large-object
 // path. Non-moving, so conservative roots just work (an ambiguous pointer keeps

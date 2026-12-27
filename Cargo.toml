@@ -9,6 +9,9 @@ exclude = ["editors/zed"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/pandemonium/marmelade"
 
 [workspace.dependencies]
 # The versions are what a published crate asks for; here the paths decide.
@@ -20,6 +23,11 @@ marmelade-toolchain = { path = "toolchain", version = "0.1.0" }
 name = "marmelade-compiler"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Marmelade compiler, as used by the `lady` command. Internal: its API is not stable."
+include = ["/src", "/LICENSE", "/ACKNOWLEDGEMENTS.md"]
 
 [dependencies]
 backtrace = "0.3.76"

@@ -7,10 +7,12 @@
 //! source file does not have, and a profile of a check spent 30% of its time
 //! paying for it.
 //!
-//! This is the hasher rustc uses for the same reason: a multiply-and-rotate over
-//! the input, which for the short strings and small integers that make up a name
-//! is a few instructions rather than a keyed permutation. It also has no random
-//! seed, so iteration order is at least the same from run to run.
+//! This is the hasher rustc used for the same reason, `FxHasher` from the `rustc-hash`
+//! crate 1.1 (copyright 2015 The Rust Project Developers, MIT or Apache-2.0), which had
+//! it from Firefox. It is a multiply-and-rotate over the input, which for the short
+//! strings and small integers that make up a name is a few instructions rather than a
+//! keyed permutation. It also has no random seed, so iteration order is at least the
+//! same from run to run.
 
 use std::hash::{BuildHasherDefault, Hasher};
 
