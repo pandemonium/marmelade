@@ -9,8 +9,6 @@ use Stdlib.Binary.
 (* traversal, the pure-Marmelade UTF-8 reference validator (module Utf8), and the *)
 (* int-parsing experiment. *)
 
-module String.
-
 signature From_Text ::= ∀α.
   { parse :: Text -> Perhaps α
   }
