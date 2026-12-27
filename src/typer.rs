@@ -1625,7 +1625,7 @@ impl phase::SymbolTable<Named> {
                     );
 
                     // The selector's dictionaries are injected at call sites in
-                    // ConstraintSet (BTreeSet) order, i.e. sorted by class name. Lay
+                    // `ConstraintSet` order, i.e. sorted by class name. Lay
                     // the body and the type out in that same order, otherwise the
                     // fixed slot the signature method is projected from disagrees with
                     // the injection whenever the signature class does not sort first
@@ -2416,12 +2416,8 @@ fn resolve_constraints(
         }
     }
 
-    // Keep dictionary parameters in the registered type scheme's constraint
-    // order. Registration and body elaboration use independently-freshened meta
-    // variables, so BTree ordering is not stable when a function needs two
-    // dictionaries from the same class (notably two different Memory_Layout
-    // applications). The caller follows the registered scheme; translate that
-    // order into the body's variables before adding parameter lambdas.
+    // The caller passes dictionaries in the registered scheme's order, which the
+    // body need not have wanted them in.
     if let Some(registered) = ctx.terms.lookup_free(symbol_name) {
         let registered = registered.instantiate();
         if let Ok(subst) = registered
@@ -2443,19 +2439,8 @@ fn resolve_constraints(
         }
     }
 
-    // If this term *is* a witness, its dictionary parameters must be bound in the
-    // exact order `resolve_witness` supplies the premise dictionaries at a use site
-    // -- i.e. the registered witness's `premises` Vec order. The `params` order
-    // above follows the *wanted* BTreeSet, which sorts by the class constructor
-    // first and only falls through to the (metavariable) argument when two
-    // constraints share a class. Those metavariables are numbered independently in
-    // the registration pass and this body pass, so two same-class premises
-    // (`Display α + Display e`) can come out reversed here relative to the caller,
-    // landing the dictionaries in swapped slots. Reorder `params` to follow the
-    // registered premises, translated into this body's metavariables by unifying
-    // the registered head against the body's head type. For single premises and
-    // for premises of distinct classes the two orders already agree, so this is a
-    // no-op except for the same-class case it exists to fix.
+    // A witness takes its premises in the order `resolve_witness` passes them: that
+    // of the registered witness.
     if let Some(witness) = witnesses.witness_named(symbol_name)
         && let Ok(subst) = witness
             .head
@@ -2681,14 +2666,8 @@ fn discharge_constraints(
                     .underlying
                     .unified_with(&type_info.inferred_type, &ctx.types)
                     .expect("expr.typed");
-                // Substitute each constraint but KEEP the scheme's own order. Going
-                // through `ConstraintSet::apply` would re-collect into a `BTreeSet`,
-                // re-sorting by the now-GROUND types -- and the fold below turns this
-                // order into the dictionary ARGUMENT order, while the callee bound its
-                // dictionary PARAMETERS against the un-grounded constraints. For two
-                // premises of the same class (`Default a + Default b`) the class name
-                // cannot break the tie, so grounding can reverse them and the two
-                // dictionaries get swapped at the call site.
+                // Not a `ConstraintSet`: two constraints that are now the same
+                // (`Display Int` twice) still take a dictionary each.
                 let use_site_constraints = use_site_type
                     .constraints
                     .iter()
@@ -3522,10 +3501,22 @@ impl Typed {
     }
 }
 
+/// Constraints without repeats, sorted by class; those of one class stay in the order
+/// they were added. This is the order dictionaries are passed in, so a substitution
+/// must not change it.
 #[derive(Debug, Clone, Default)]
-pub struct ConstraintSet(BTreeSet<Constraint>);
+pub struct ConstraintSet(Vec<Constraint>);
 
 impl ConstraintSet {
+    fn insert(&mut self, constraint: Constraint) {
+        let Self(constraints) = self;
+        let start = constraints.partition_point(|c| c.name() < constraint.name());
+        let end = constraints.partition_point(|c| c.name() <= constraint.name());
+        if !constraints[start..end].contains(&constraint) {
+            constraints.insert(end, constraint);
+        }
+    }
+
     fn _len(&self) -> usize {
         self.0.len()
     }
@@ -3550,14 +3541,11 @@ impl ConstraintSet {
     }
 
     fn apply(&self, subst: &Substitutions) -> Self {
-        let Self(constraints) = self;
-        Self(constraints.iter().map(|c| c.apply(subst)).collect())
+        self.iter().map(|c| c.apply(subst)).collect()
     }
 
-    fn union(&self, ConstraintSet(rhs): ConstraintSet) -> ConstraintSet {
-        let Self(lhs) = self;
-
-        Self(lhs.union(&rhs).cloned().collect())
+    fn union(&self, rhs: ConstraintSet) -> ConstraintSet {
+        self.iter().cloned().chain(rhs.into_iter()).collect()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Constraint> {
@@ -3581,14 +3569,24 @@ impl ConstraintSet {
     }
 }
 
+impl FromIterator<Constraint> for ConstraintSet {
+    fn from_iter<I: IntoIterator<Item = Constraint>>(constraints: I) -> Self {
+        let mut set = Self::default();
+        for constraint in constraints {
+            set.insert(constraint);
+        }
+        set
+    }
+}
+
 impl From<&[Constraint]> for ConstraintSet {
     fn from(value: &[Constraint]) -> Self {
-        Self(value.iter().cloned().collect())
+        value.iter().cloned().collect()
     }
 }
 impl From<&[&Constraint]> for ConstraintSet {
     fn from(value: &[&Constraint]) -> Self {
-        Self(value.iter().copied().cloned().collect())
+        value.iter().copied().cloned().collect()
     }
 }
 
@@ -8983,6 +8981,52 @@ impl fmt::Display for RecordType {
         }
 
         write!(f, " }}")
+    }
+}
+
+#[cfg(test)]
+mod constraint_set_tests {
+    use super::*;
+    use crate::parser::IdentifierPath;
+
+    fn constraint(class: &str, argument: Type) -> Constraint {
+        let class = QualifiedName::new(IdentifierPath::new("Test"), class);
+        Constraint::from_assumed_spine(Type::application(Type::Constructor(class), argument))
+    }
+
+    #[test]
+    fn a_substitution_keeps_the_order_of_one_class() {
+        let [a, b] = [MetaVariable::fresh(), MetaVariable::fresh()];
+        let set = |a: Type, b: Type| {
+            [
+                constraint("Show", b.clone()),
+                constraint("Show", a.clone()),
+                constraint("Equal", a),
+                constraint("Show", b),
+            ]
+            .into_iter()
+            .collect::<ConstraintSet>()
+        };
+        let before = set(Type::Variable(a.clone()), Type::Variable(b.clone()));
+
+        for (first, second) in [
+            (BaseType::Int, BaseType::Bool),
+            (BaseType::Bool, BaseType::Int),
+        ] {
+            let [first, second] = [Type::Base(first), Type::Base(second)];
+            let subst = Substitutions::from(vec![
+                (a.clone(), first.clone()),
+                (b.clone(), second.clone()),
+            ]);
+            assert_eq!(
+                before.apply(&subst).into_iter().collect::<Vec<_>>(),
+                [
+                    constraint("Equal", first.clone()),
+                    constraint("Show", second),
+                    constraint("Show", first),
+                ]
+            );
+        }
     }
 }
 

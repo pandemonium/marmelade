@@ -52,12 +52,8 @@ impl Witness {
         witness: phase::TypeSignature<Named>,
         ctx: &TypingContext,
     ) -> Typing<Self> {
-        // `premises` order IS the dictionary argument order: `resolve_witness` folds
-        // the evidence spine over it, and the witness body binds its dictionary
-        // parameters in the registered scheme's `ConstraintSet` order. Both sides must
-        // therefore use that one order -- taking the premises in *declaration* order
-        // instead would introduce a second, competing convention that disagrees
-        // whenever a witness is written `C b + C a`.
+        // Dictionaries are passed in the order of `premises`, so they must come from
+        // the scheme's `ConstraintSet`, not from the signature as written.
         let witness_signature = witness.type_scheme(&HashMap::default(), ctx)?;
         let witness_type = witness_signature.instantiate();
 

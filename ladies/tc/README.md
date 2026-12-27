@@ -32,6 +32,7 @@ these hermetic tests avoid interpolation and print `prim_show`/method results di
 | 09 | `09_traversable` | `traverse` constrained by a *distinct* `Applicative f` — the hardest | `6` | ✅ ran |
 | 11 | `11_unused_constraints` | a dictionary is passed for every constraint declared, used or not | see `expected` | ✅ ran |
 | 12 | `12_constrained_witness_methods` | a method's own constraints, in any order; fields several records share | see `expected` | ✅ ran |
+| 13 | `13_recursive_same_class` | a recursive call passes several dictionaries of one class in the right order | see `expected` | ✅ ran |
 
 Difficulty rises roughly monotonically: 01–03 are concrete dispatch, 04–05 add
 premises on functions and instances, 06–07 add higher kinds, and 08–09 put constraints

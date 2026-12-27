@@ -1,0 +1,48 @@
+use Stdlib.
+
+(* A recursive call passes several dictionaries of one class on in the order it *)
+(* received them.                                                               *)
+
+two :: ∀α β. Display α + Display β |- Int -> α -> β -> Text := λn a b.
+  if n = 0 then "`a` `b`" else two (n - 1) a b
+
+four :: ∀α β γ δ. Display α + Display β + Display γ + Display δ |- Int -> α -> β -> γ -> δ -> Text :=
+  λn a b c d.
+    if n = 0 then "`a` `b` `c` `d`" else four (n - 1) a b c d
+
+(* the constraints in another order than the parameters *)
+reversed :: ∀α β γ. Display γ + Display β + Display α |- Int -> α -> β -> γ -> Text := λn a b c.
+  if n = 0 then "`a` `b` `c`" else reversed (n - 1) a b c
+
+one_unused :: ∀α β γ. Display α + Ord α + Display β + Display γ |- Int -> α -> β -> γ -> Text :=
+  λn a b c.
+    if n = 0 then "`b` `c`" else one_unused (n - 1) a b c
+
+(* the arguments trade places, and so must their dictionaries *)
+trading :: ∀α. Display α |- Int -> α -> α -> Text := λn a b.
+  if n = 0 then "`a` `b`" else trading (n - 1) b a
+
+inferred := λn a b c.
+  if n = 0 then "`a` `b` `c`" else inferred (n - 1) a b c
+
+Chain ::= ∀α β. End | Link α β (Chain α β)
+
+witness ∀α β. Display β + Display α |- Display (Chain α β) :=
+  { display := λchain.
+      deconstruct chain into
+        End           -> "."
+      | Link a b rest -> "`a` `b` `rest`"
+  }
+
+(* two parameters of one type take the same dictionary twice *)
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline (two 1 "x" 42)
+  print_endline (two 2 1 2)
+  print_endline (four 1 "x" 42 true 1.5)
+  print_endline (four 2 "x" 42 true 1.5)
+  print_endline (reversed 1 "x" 42 true)
+  print_endline (one_unused 1 "x" 42 true)
+  print_endline (trading 1 "x" "y")
+  print_endline (inferred 1 "x" 42 true)
+  print_endline "`Link "x" 42 (Link "y" 43 End)`"
