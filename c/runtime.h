@@ -151,7 +151,10 @@ struct Tuple {
     // No `len` field: like `Data`, the element count is recovered from the GC
     // header's body size (`body / sizeof(Value)`), saving 8 bytes per tuple. A
     // tuple body is exactly `n * sizeof(Value)`, so the division is exact.
-    Value elems[]; // flexible array member
+    //
+    // `[0]` rather than `[]` means the same to clang, but only clang 19 and later
+    // accept `[]` in a struct with no other member; Ubuntu 24.04 has 18.
+    Value elems[0];
 };
 
 // A constructor value of a sum type: a small integer `tag` (the constructor's
@@ -165,7 +168,7 @@ struct Data {
     // No `tag` body word: the constructor tag lives in the GC header's `ctag`
     // byte (see gc.h), so a constructor node is 8 B leaner. Fields are inline,
     // exactly like a tuple; the count is recovered from the header body size.
-    Value fields[]; // flexible array member
+    Value fields[0]; // as in `Tuple`
 };
 
 // Owned (heap) text. Declared here so `VText` can build one; defined in gc.c.

@@ -66,12 +66,12 @@ pub enum Fault {
     Compilation(#[from] CompilationError),
 
     #[error(
-        "the C compiler `{0}` was not found. Install clang \
+        "the C compiler `{0}` was not found. Install clang 18 or newer \
          (macOS: `xcode-select --install`), or name another compiler in CC"
     )]
     NoCCompiler(String),
 
-    #[error("the C compiler `{0}` failed")]
+    #[error("the C compiler `{0}` failed (it has to be clang 18 or newer)")]
     CCompiler(String),
 
     #[error("{}: {error}", .path.display())]
