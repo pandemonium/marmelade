@@ -4,12 +4,14 @@
 //! point Zed at the language server, and to present its completions. The server finds
 //! the standard library by itself.
 
+use std::{fs, path::Path};
 use zed_extension_api::{
     self as zed,
     lsp::{Completion, CompletionKind},
     serde_json,
     settings::LspSettings,
-    CodeLabel, CodeLabelSpan, LanguageServerId, Result, Worktree,
+    Architecture, CodeLabel, CodeLabelSpan, DownloadedFileType, GithubReleaseOptions,
+    LanguageServerId, LanguageServerInstallationStatus, Os, Result, Worktree,
 };
 
 struct Marmelade;
@@ -20,6 +22,13 @@ const SERVER: &str = "lady-lsp";
 /// The Marmelade toolchain's command, and what makes it a language server.
 const TOOLCHAIN: &str = "lady";
 const SERVE: &str = "lsp";
+
+/// Where releases of the toolchain are published.
+const REPOSITORY: &str = "pandemonium/marmelade";
+
+/// Downloads go into directories named by this and the version, in the directory Zed
+/// gives the extension to work in.
+const DOWNLOAD: &str = "lady-";
 
 impl zed::Extension for Marmelade {
     fn new() -> Self {
@@ -39,23 +48,28 @@ impl zed::Extension for Marmelade {
             .map(|binary| (binary.path, binary.arguments))
             .unwrap_or_default();
 
-        match (path, worktree.which(TOOLCHAIN)) {
-            (Some(command), _) => Ok(zed::Command {
+        match path {
+            Some(command) => Ok(zed::Command {
                 command,
                 args: arguments.unwrap_or_default(),
                 env: Vec::new(),
             }),
-            (None, Some(command)) => Ok(zed::Command {
-                command,
+            None => Ok(zed::Command {
+                command: match worktree.which(TOOLCHAIN) {
+                    Some(installed) => installed,
+                    None => downloaded(id).map_err(|error| {
+                        format!(
+                            "`{TOOLCHAIN}` is not on PATH, and downloading it failed: {error}. \
+                             Install the Marmelade toolchain \
+                             (https://github.com/{REPOSITORY}), or set \
+                             `\"lsp\": {{ \"{SERVER}\": {{ \"binary\": \
+                             {{ \"path\": \"…\" }} }} }}` in your Zed settings."
+                        )
+                    })?,
+                },
                 args: arguments.unwrap_or_else(|| vec![SERVE.to_owned()]),
                 env: Vec::new(),
             }),
-            (None, None) => Err(format!(
-                "`{TOOLCHAIN}` was not found on PATH. Install the Marmelade toolchain \
-                 (`just install` in the Marmelade repository), or set \
-                 `\"lsp\": {{ \"{SERVER}\": {{ \"binary\": {{ \"path\": \"…\" }} }} }}` \
-                 in your Zed settings."
-            )),
         }
     }
 
@@ -78,6 +92,83 @@ impl zed::Extension for Marmelade {
 
 fn settings(id: &LanguageServerId, worktree: &Worktree) -> Option<LspSettings> {
     LspSettings::for_worktree(id.as_ref(), worktree).ok()
+}
+
+/// The newest released toolchain, downloaded unless an earlier start already did.
+/// Without a network, whatever was downloaded before will do.
+fn downloaded(id: &LanguageServerId) -> Result<String> {
+    let status = |status| zed::set_language_server_installation_status(id, &status);
+
+    status(LanguageServerInstallationStatus::CheckingForUpdate);
+    let command = newest(|| status(LanguageServerInstallationStatus::Downloading))
+        .or_else(|error| earlier_download().ok_or(error));
+    status(match &command {
+        Ok(_) => LanguageServerInstallationStatus::None,
+        Err(error) => LanguageServerInstallationStatus::Failed(error.clone()),
+    });
+    command
+}
+
+fn newest(downloading: impl FnOnce()) -> Result<String> {
+    let (os, architecture) = zed::current_platform();
+    let wanted = asset(os, architecture)?;
+    let release = zed::latest_github_release(
+        REPOSITORY,
+        GithubReleaseOptions {
+            require_assets: true,
+            pre_release: false,
+        },
+    )?;
+    let directory = format!("{DOWNLOAD}{}", release.version);
+    let command = format!("{directory}/{TOOLCHAIN}");
+
+    if !Path::new(&command).is_file() {
+        let asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == wanted)
+            .ok_or_else(|| format!("release {} has no {wanted}", release.version))?;
+
+        downloading();
+        zed::download_file(&asset.download_url, &directory, DownloadedFileType::GzipTar)?;
+        zed::make_file_executable(&command)?;
+
+        for old in downloads().filter(|name| *name != directory) {
+            // One that is still running, or otherwise stays, does no harm.
+            let _ = fs::remove_dir_all(old);
+        }
+    }
+
+    Ok(command)
+}
+
+fn earlier_download() -> Option<String> {
+    downloads()
+        .map(|directory| format!("{directory}/{TOOLCHAIN}"))
+        .find(|command| Path::new(command).is_file())
+}
+
+fn downloads() -> impl Iterator<Item = String> {
+    fs::read_dir(".")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with(DOWNLOAD))
+}
+
+/// What `.github/workflows/release.yml` calls the toolchain for a platform.
+fn asset(os: Os, architecture: Architecture) -> Result<String> {
+    let system = match os {
+        Os::Mac => Ok("apple-darwin"),
+        Os::Linux => Ok("unknown-linux-gnu"),
+        Os::Windows => Err("there is no Marmelade toolchain for Windows yet"),
+    }?;
+    let processor = match architecture {
+        Architecture::Aarch64 => Ok("aarch64"),
+        Architecture::X8664 => Ok("x86_64"),
+        Architecture::X86 => Err("there is no Marmelade toolchain for 32-bit x86"),
+    }?;
+    Ok(format!("lady-{processor}-{system}.tar.gz"))
 }
 
 /// Present completions like Zed's Rust support: the name and its type form one
@@ -171,3 +262,22 @@ fn variable_code_label(name: &str, detail: &str, kind: CompletionKind) -> CodeLa
 }
 
 zed::register_extension!(Marmelade);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_download_is_one_the_release_makes() {
+        let workflow = include_str!("../../../.github/workflows/release.yml");
+        for os in [Os::Mac, Os::Linux] {
+            for architecture in [Architecture::Aarch64, Architecture::X8664] {
+                let asset = asset(os, architecture).expect("a supported platform");
+                let target = asset
+                    .trim_start_matches("lady-")
+                    .trim_end_matches(".tar.gz");
+                assert!(workflow.contains(&format!("target: {target},")), "{target}");
+            }
+        }
+    }
+}

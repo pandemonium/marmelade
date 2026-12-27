@@ -22,4 +22,4 @@ install-zed:
 # Rebuild the Zed extension's checked-in wasm after editing editors/zed/src
 extension:
     cargo build --manifest-path editors/zed/Cargo.toml --release --target wasm32-wasip2
-    cp editors/zed/target/wasm32-wasip2/release/lady_zed.wasm editors/zed/extension.wasm
+    cp editors/zed/target/wasm32-wasip2/release/marmelade_zed.wasm editors/zed/extension.wasm

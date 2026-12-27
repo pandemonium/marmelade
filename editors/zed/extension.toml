@@ -1,8 +1,9 @@
 id = "marmelade"
 name = "Marmelade"
-version = "0.3.0"
+version = "0.4.0"
 schema_version = 1
-description = "Marmelade (.lady): highlighting, and diagnostics via lady-lsp."
+description = "Support for the Marmelade programming language (.lady files)."
+repository = "https://github.com/pandemonium/marmelade"
 authors = ["Patrik Andersson <pandersson@gmail.com>"]
 
 # The extension is a wasm component (src/lib.rs), prebuilt into `extension.wasm`
@@ -12,14 +13,15 @@ authors = ["Patrik Andersson <pandersson@gmail.com>"]
 kind = "Rust"
 version = "0.7.0"
 
-# Zed only registers a grammar that is declared here, but for a locally
-# installed extension it never looks at these fields: what gets loaded is the
-# prebuilt `grammars/marmelade.wasm`. Publishing fills them in; see ../README.md.
+# What Zed's registry builds the grammar from, so after a grammar change `rev` has to
+# move to a pushed commit that has it. A copy made by `just install-zed` ignores this
+# and loads the prebuilt `grammars/marmelade.wasm`.
 [grammars.marmelade]
-repository = ""
-rev = ""
+repository = "https://github.com/pandemonium/marmelade"
+rev = "9d8c0c07901004c3d149734a58a16d7ceabf2667"
+path = "editors/tree-sitter-marmelade"
 
-# The server is `lady lsp`, with `lady` found on PATH;
+# The server is `lady lsp`, with `lady` found on PATH or else downloaded;
 # `"lsp": { "lady-lsp": { "binary": { "path": ... } } }` overrides.
 [language_servers.lady-lsp]
 name = "Marmelade"

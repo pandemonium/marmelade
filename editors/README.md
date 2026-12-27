@@ -25,7 +25,9 @@ The extension runs, in this order:
 
 1. `"lsp": { "lady-lsp": { "binary": { "path": "…" } } }` in Zed's settings, the
    user's or the project's;
-2. `lady lsp`, with `lady` found on `PATH`.
+2. `lady lsp`, with `lady` found on `PATH`;
+3. `lady lsp` from the newest GitHub release, downloaded into Zed's own directory for
+   the extension. That one is only for the editor: it does not put `lady` on `PATH`.
 
 It does not look for a server inside the open folder by itself: that would run a
 binary out of whatever happens to be open. This repository asks for its own in
@@ -143,16 +145,32 @@ plus an adapter, and needs the grammar to live in a git repository.
 
 ## Publishing
 
-Zed builds grammars from git, but not necessarily from a repository of their own:
-the manifest takes a `path`, as does the registry's entry for the extension. To
-publish, delete the checked-in `.wasm` files and point the manifest here:
+Zed's registry builds the extension and the grammar from this repository, at the
+commits named in two places:
 
-```toml
-[grammars.marmelade]
-repository = "https://github.com/pandemonium/lukas-rs"
-rev = "<commit sha>"
-path = "editors/tree-sitter-marmelade"
-```
+* `rev` in `zed/extension.toml` is the commit the **grammar** is built from. After
+  changing the grammar, push it and move `rev` to that commit.
+* The registry's own list names the commit the **extension** is built from:
+
+  ```toml
+  # extensions.toml in zed-industries/extensions
+  [marmelade]
+  submodule = "extensions/marmelade"
+  path = "editors/zed"
+  version = "0.4.0"
+  ```
+
+  `version` has to be the one in `zed/extension.toml` at that commit. A new version is
+  a pull request there that moves both.
+
+The registry ignores the checked-in `.wasm` files, and it wants the licence inside
+`zed/`, which is why there is a copy.
+
+The extension downloads `lady` from this repository's GitHub releases, so the first
+release has to exist before the extension is submitted. To make one, set `version` in
+the root `Cargo.toml` (and beside the three paths under it), then push the tag
+`v<version>`. `.github/workflows/release.yml` builds and tries every platform and
+leaves a draft release to look over and publish by hand.
 
 ## How it works, and what it does not do
 
