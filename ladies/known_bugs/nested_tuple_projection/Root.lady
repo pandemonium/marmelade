@@ -1,0 +1,10 @@
+(* `.0.1` is read as the number 0.1, so nested tuple projections do not parse.     *)
+(*                                                                                 *)
+(* Expected: 2                                                                     *)
+(* Actual:   parse error: `parse_projection` has no rule for this input            *)
+
+pair := ((1, 2), 3)
+
+start := λ_.
+  print_endline "##TC"
+  print_endline "`pair.0.1`"

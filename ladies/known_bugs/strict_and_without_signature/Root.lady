@@ -1,0 +1,13 @@
+(* Without a type signature, `and` and `or` run their right side even when the     *)
+(* left side decides.                                                              *)
+(*                                                                                 *)
+(* Expected: false                                                                 *)
+(* Actual:   aborts with "right side ran"                                          *)
+
+use Stdlib.
+
+both := λa. a and omg_wtf_bbq "right side ran"
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline "`both false`"

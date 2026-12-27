@@ -1,66 +1,74 @@
-# Known bugs — failing repros
+# Known bugs
 
-A collection of minimal programs that currently **fail** (parse error, type error,
-or run-time crash), each documenting a real open bug. Nothing here is expected to
-pass yet; the point is to pin the bugs down with the smallest reproduction and the
-exact error, so they're easy to pick up later.
+The list of open bugs in the compiler, the runtime and the standard library. Last checked
+2026-12-27, through the C backend.
 
-Add new cases as their own folder with a `Root.lady` whose header comment states
-**Expected** vs **Actual**, following the style of the existing ones.
+A bug that fits in a small program gets a folder here with a `Root.lady`, whose header
+comment states **Expected** and **Actual**. Nothing marked open is expected to pass. When
+one is fixed, move its row to *Fixed* and keep the program as a guard.
 
 Run one, or survey them all with `./ladies/known_bugs/run.sh`:
 
 ```
-cargo run -q -p marmelade -- run ladies/known_bugs/hkt_sum_extract
+cargo run -q -p marmelade -- run ladies/known_bugs/library_name_capture
 ```
 
-## Cases living here
+## Fix first
 
-### Parser / layout
+1. `library_name_capture`: an ordinary program can break the library without an error.
+2. `list_stack_overflow`: crashes on input of a normal size.
+3. `div_by_zero`: gives a random number.
+4. `premised_witness_method`: no generic type can be made `Hashable`.
 
-| Folder | Bug | Error |
-|--------|-----|-------|
-| `prefix_operator` | Prefix-expression parser has no error path: negative literals `(-5)`, operator sections `(+ 1)`, trailing comma `(1, 2,)`. | panic `src/parser.rs:1426` |
-| `qualified_ctor_pattern` | A qualified constructor in a *pattern* (`Root.Cons`, `M.Red`) crashes the pattern parser (also blocks matching a module's constructors). | panic `src/parser.rs:2090` |
-| `brace_on_last_line` | A record *type*'s closing `}` must be on its own line; on the last field's line it fails. | `parse error: expected }` |
-| `multiline_application` | *Mostly a misunderstanding:* multi-line application works via the offside rule (head on its own line, args indented past it and aligned). Two real footguns remain: head left on the `:=` line with a wrapped arg **panics**; args at the *same* column as the head silently take the last one. | panic `src/main.rs:87` |
+## Open
 
-### Lexer / comments
+### Names and modules
 
-| Folder | Bug | Error |
-|--------|-----|-------|
-| `nested_block_comment` | Block comments don't nest: `(* a (* b *) c *)`. The first `*)` closes it, leaving a dangling `*)`. | panic `src/lexer.rs:78` |
-| `comment_between_decls` | A *multi-line* block comment *between* two top-level declarations (single-line, or at top-of-file, is fine). Newlines inside the comment emit spurious layout tokens. | panic `src/main.rs:87` |
+| Folder | Bug | What happens |
+|--------|-----|--------------|
+| `library_name_capture` | A program's own top-level names replace the library's, inside the library. `resolve_free_term_name` (`src/ast/namer.rs`) searches the enclosing modules before the `use`s, and `Root` encloses every library module. | Wrong results, or a type error inside the library |
+| `mutual_recursion` | Two top-level functions that call each other. | `undefined name Root.pong` |
+| `opaque_record_leak` | `opaque` does not hide the fields of a record from other modules. | Compiles |
 
-### Names / modules
+### Parser and layout
 
-| Folder | Bug | Error |
-|--------|-----|-------|
-| `mutual_recursion` | Two top-level functions that call each other. Self-recursion and acyclic forward references work; a dependency *cycle* doesn't — the first def can't see the second. | `type error: undefined name Root.pong` |
-| `use_local_module` | `use M.` on a module defined in the same file is resolved as a file import and fails; no way to open a local module unqualified. | `I/O error: No such file or directory` |
+| Folder | Bug | What happens |
+|--------|-----|--------------|
+| `multiline_application` | Arguments at the *same* column as the function are read as separate items, and the binding takes the last one. An argument wrapped below `r := f 1` is not accepted. | Wrong result; parse error |
+| `nested_tuple_projection` | `pair.0.1` is read as `pair` and the number `0.1`. | Parse error |
+| `qualified_ctor_pattern` | A qualified constructor in a *pattern* (`Root.Cons`, `M.Red`). | Parse error |
+| `multiline_record_pattern` | A record pattern cannot span lines. | `expected }` |
+| `brace_on_last_line` | The closing `}` of a record *type* must be on its own line. | `expected }` |
+| `nested_block_comment` | Block comments don't nest: the first `*)` closes `(* a (* b *) c *)`. | Parse error |
 
-### Types / runtime
+### Types and runtime
 
-| Folder | Bug | Error |
-|--------|-----|-------|
-| `premised_witness_method` | A witness with a premise, for a signature whose method has its own constraint: `Hashable α \|- Hashable (Box α)`. No generic type can be made hashable this way. | panic `no entry found for key`, `discharge_constraints` in `src/typer.rs` |
-| `div_by_zero` | Integer division by zero aborts the host process instead of a controlled error (only known at run time, so it type-checks). | panic `src/builtin.rs:337` |
-| `hkt_sum_extract` | *(FIXED — now a passing guard; see Fixed below)* | prints `41` |
-| `hkt_sum_ok` | *(companion to `hkt_sum_extract` — the concrete-`f` contrast)* | prints `41` |
+| Folder | Bug | What happens |
+|--------|-----|--------------|
+| `div_by_zero` | `/` and `%` by zero are not checked. | A random number |
+| `premised_witness_method` | A witness with a premise, for a signature whose method has its own constraint: `Hashable α \|- Hashable (Box α)`. | Compiler panics in `discharge_constraints` (`src/typer.rs`) |
+| `strict_and_without_signature` | In a function without a type signature, `and` and `or` always run their right side. | Runs what it should skip |
 
-## Related failing cases living elsewhere
+### Standard library
 
-These already have homes in the repo; listed here so the full set is discoverable.
+| Where | Bug | What happens |
+|-------|-----|--------------|
+| `list_stack_overflow` | `List.map`, `filter`, `append`, `zip` and `sort` are not tail recursive; `fmap` and `take`, `unfold`, `collect`, `zip_with_index` are written the same way. | Crash: `sort` between 32,000 and 64,000 elements, `map`, `filter` and `append` above 100,000, `zip` above 160,000 |
+| `ladies/benchmarks/utf8_get` | `Text.Utf8.is_valid` overflows the stack on a text of 6 MB. | Crash |
+| `Tree_Map` | Never balanced, so keys inserted in order make one long chain. `map_with_key` always builds one. | Slow |
+| `Json` | Waiting for a rewrite. No `true`, `false` or `null`; only an object or array at the top; `\ud83d\ude00` rejected; `[1]]`, `[[1]`, `[1] x`, `[007]` and `[1.]` accepted; large integers lose digits. | Wrong results |
 
-| Where | Bug | Error |
-|-------|-----|-------|
-| `ladies/nested_deconstruct/` | An *inline* nested `deconstruct` mis-parses — the outer `\| …` clause is wrongly attached to the inner match (clause-attachment / layout). | parse error |
-| `ladies/lang/09_pattern_matching/` | Coverage checker false positive: enumerating all four two-scrutinee `This`/`Nope` cases rejects the last as *not useful*. | `type error: … -> #2 is not useful` |
+### Backends
 
-See each program's header comment / the panel READMEs for the full write-up.
+| Where | Bug | What happens |
+|-------|-----|--------------|
+| Scheme | Cannot compile a program that uses `Stdlib`. | `Root.Prelude.Float.ss: No such file or directory` |
 
 ## Fixed
 
+- **Fixed since they were recorded** (all kept as guards): `prefix_operator` (`(-5)` works; `(+ 1)`
+  and `(1, 2,)` are parse errors), `comment_between_decls`, `use_local_module`,
+  `ladies/nested_deconstruct/`, and the false *not useful* in `ladies/lang/09_pattern_matching/`.
 - **Recursive dictionary method** (`ladies/examples/22_monoid_and_foldable/`) — a ground
   `Foldable List` witness whose `fold_right` recurses through the class method crashed
   with `BadProjection … Ordinal(0)`. Fixed in `resolve_constraints`: a recursive
@@ -90,7 +98,8 @@ See each program's header comment / the panel READMEs for the full write-up.
   type `f` instead of `f α`. Fixed by rebuilding the applied spine in that fallback. This
   is what unblocks `Fix`/`cata` and the whole recursion-schemes layer.
 - **Cyclic substitution in multi-clause `deconstruct`** (`functor_partial_multi_ctor/`,
-  now a passing guard) — elaborating a `Functor` witness for a *partially applied*,
+  fixed, but the program fails again: it defines `get`, see `library_name_capture`) —
+  elaborating a `Functor` witness for a *partially applied*,
   *multi-constructor* type (e.g. `Functor (Q a)` where `Q ::= ∀a r. MkQ1 a r | MkQ2 a r`)
   overflowed the stack in the typer. Each match clause normalizes the scrutinee to its
   own freshly-instantiated constructor spine; unifying those spines across clauses

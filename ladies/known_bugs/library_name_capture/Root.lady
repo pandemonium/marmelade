@@ -1,0 +1,18 @@
+(* A program's own top-level names replace the library's, inside the library.       *)
+(*                                                                                 *)
+(* Expected: 218 219                                                               *)
+(* Actual:   7 7. `Hash_Table` uses the `modify` below instead of the one from     *)
+(*           `Control.State`, so every key hashes to the seed.                     *)
+(*                                                                                 *)
+(* If the types don't fit, it is a type error inside the library instead:          *)
+(* `get := λx. x` is enough. So are `append`, `bind`, `eval`, `fold_right`,        *)
+(* `modify`, `next`, `pure` and `state`.                                           *)
+
+use Stdlib.
+use Stdlib.Data.Hash_Table.
+
+modify :: ∀σ. (σ -> σ) -> State σ Unit := λ_. pure ()
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline "`hash_with (Simple_Hasher.make 7) 1` `hash_with (Simple_Hasher.make 7) 2`"

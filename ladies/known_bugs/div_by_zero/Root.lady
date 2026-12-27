@@ -1,10 +1,7 @@
-(* Runtime bug: integer division by zero panics the host (Rust) process at *)
-(* src/builtin.rs:337 instead of surfacing a controlled Marmelade error. The *)
-(* divisor is only known at run time, so this passes the type checker and then *)
-(* aborts the interpreter. *)
+(* Integer division by zero is not checked. `%` has the same problem. *)
 (* *)
 (* Expected: a graceful error (or a defined result). *)
-(* Actual:   panic at src/builtin.rs:337 *)
+(* Actual:   prints a random number *)
 
 start := λ_.
   print_endline "##TC"

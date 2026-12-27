@@ -14,12 +14,12 @@
 (* *)
 (* The two genuine sharp edges:                                                   *)
 (*   1. Head left on the `:=` line with the argument wrapped below (this repro)   *)
-(*      PANICS instead of either continuing or giving a clean parse error.        *)
+(*      is a parse error reported at `start`, not at the wrapped argument.        *)
 (*   2. Arguments at the SAME column as the head are read as separate items and   *)
 (*      the binding silently takes the LAST one (`r := 2` here) -- no error.      *)
 (* *)
 (* Expected: a clean error (or `f 1 2 = 3`).                                      *)
-(* Actual:   panic at src/main.rs ("Expected a return value"), start dropped.     *)
+(* Actual:   parse error at `start`: `parse_declaration` has no rule for this input *)
 
 f := λa b. a + b
 

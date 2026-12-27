@@ -1,0 +1,21 @@
+(* A record pattern cannot span lines, though a record value and type can.         *)
+(*                                                                                 *)
+(* Expected: 3                                                                     *)
+(* Actual:   parse error: expected }                                               *)
+
+use Stdlib.
+
+Point ::=
+  { X :: Int
+    Y :: Int
+  }
+
+sum_of :: Point -> Int := λpoint.
+  deconstruct point into
+    { X: x
+      Y: y
+    } -> x + y
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline "`sum_of { X := 1; Y := 2 }`"

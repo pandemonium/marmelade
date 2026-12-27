@@ -1,0 +1,16 @@
+(* `opaque` does not hide the fields of a record from other modules.               *)
+(*                                                                                 *)
+(* Expected: an error at `state.Length`: `Vector_State` is opaque                  *)
+(* Actual:   prints 1                                                              *)
+
+use Stdlib.
+use Stdlib.Data.Vector.
+
+main :: IO Unit :=
+  let* vector = Vector.from_list (Cons 1 Nil) in
+  let* state = Vector.get_vector_state vector in
+  IO.output "`state.Length`"
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  IO.unsafe_run_IO main

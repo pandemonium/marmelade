@@ -1,3 +1,4 @@
+(* FIXED, kept as a guard. What follows describes the original bug. *)
 (* Module bug: `use` only works for *external* modules (library files). Applied to *)
 (* a module defined *in the same file*, `use M.` is still resolved as a file *)
 (* import, so the compiler goes looking for a source file that doesn't exist and *)

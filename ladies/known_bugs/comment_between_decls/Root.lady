@@ -1,3 +1,4 @@
+(* FIXED, kept as a guard. What follows describes the original bug. *)
 (* Layout/comment bug: a *multi-line* block comment sitting *between* two top-level *)
 (* declarations crashes (src/main.rs:87). A single-line comment in the same spot is *)
 (* fine, and a multi-line comment at the very top of the file is fine -- it's the *)

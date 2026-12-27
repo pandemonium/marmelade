@@ -1,3 +1,4 @@
+(* FIXED, kept as a guard. What follows describes the original bug. *)
 (* Parser bug: the prefix-expression parser has no error path -- when it meets a *)
 (* token that can't *start* an expression it panics (src/parser.rs:1426) instead *)
 (* of reporting a parse error. Several reasonable things trip it: *)

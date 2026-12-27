@@ -1,0 +1,11 @@
+(* `List` functions that recurse before building the cell overflow the stack on    *)
+(* long lists.                                                                     *)
+(*                                                                                 *)
+(* Expected: 1000000                                                               *)
+(* Actual:   segmentation fault                                                    *)
+
+use Stdlib.
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline "`List.length (List.map (λx. x + 1) (List.tabulate 1000000 (λi. i)))`"
