@@ -1,0 +1,4 @@
+buckets: 8; 8; 16; 16; 32; 32; 64; 512; 
+capacity 15: 21 of 21 found, absent key found: false
+capacity 0: 100 of 100 found, absent key found: false
+capacity 35: 35 of 35 found, absent key found: false

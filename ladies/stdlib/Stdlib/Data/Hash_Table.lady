@@ -90,9 +90,12 @@ module Hash_Table:
     λcapacity.
       with_random_seed capacity Simple_Hasher.make
 
+  (* Always a power of two; probing does not reach every bucket otherwise. *)
   buckets_for_capacity :: Int -> Int := λcount.
-    if count <= 7 then 8
-    else ((count + 6) / 7) * 8
+    let loop = λbuckets.
+      if Raw_Table.Raw_State.usable_capacity buckets >= count then buckets
+      else loop (2 * buckets)
+    in loop 8
 
   from_array :: ∀α β. Eq α + Hashable α |- Array (α, β) -> IO (Hash_Table α β) := λarray.
     let capacity = Array.length array in

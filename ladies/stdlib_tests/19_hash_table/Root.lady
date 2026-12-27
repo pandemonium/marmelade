@@ -1,0 +1,35 @@
+use Stdlib.
+use Stdlib.Data.Hash_Table.
+
+sizes :: List Int := Cons 0 (Cons 7 (Cons 8 (Cons 14 (Cons 15 (Cons 28 (Cons 29 (Cons 427 Nil)))))))
+
+(* Every key is a multiple of 24, so they collide heavily. *)
+fill :: Int -> Int -> Hash_Table Int Int -> IO Unit := λi n table.
+  if i < n then
+    let* _ = Hash_Table.insert (i * 24) i table in
+    fill (i + 1) n table
+  else pure ()
+
+found :: Int -> Int -> Hash_Table Int Int -> IO Int := λi n table.
+  if i < n then
+    let* value = Hash_Table.lookup (i * 24) table in
+    let* rest = found (i + 1) n table in
+    pure (if value = This i then 1 + rest else rest)
+  else pure 0
+
+check :: Int -> Int -> IO Unit := λcapacity n.
+  let* table = Hash_Table.make capacity (Simple_Hasher.make 0) in
+  let* _ = fill 0 n table in
+  let* count = found 0 n table in
+  let* missing = Hash_Table.lookup 1 table in
+  IO.output "capacity `capacity`: `count` of `n` found, absent key found: `Perhaps.is_this missing`"
+
+main :: IO Unit :=
+  let* _ = IO.output "buckets: `List.map Hash_Table.buckets_for_capacity sizes`" in
+  let* _ = check 15 21 in
+  let* _ = check 0 100 in
+  check 35 35
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  IO.unsafe_run_IO main
