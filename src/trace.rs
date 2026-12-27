@@ -1,10 +1,10 @@
-//! Diagnostic tracing shared by both binaries.
+//! Diagnostic tracing shared by the binaries.
 //!
 //! Debug output goes to **stderr** and is **off by default**; select it with
 //! `RUST_LOG`, e.g.
 //!
 //! ```text
-//! RUST_LOG=lukas::typer=trace  cargo run -q --bin lukas -- --source ...
+//! RUST_LOG=marmelade_compiler::typer=trace  cargo run -q --bin mc -- --source ...
 //! ```
 //!
 //! Program output (stdout: `print_endline`, the `####` / `$$$$` / `##TC`

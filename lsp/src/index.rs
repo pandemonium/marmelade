@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use lukas::{
+use marmelade_compiler::{
     ast::{
         ApplyTypeExpr, ArrowTypeExpr, ConstraintExpression, Expr, ProductElement, Segment,
         TupleTypeExpr, TypeExpression, TypeSignature,

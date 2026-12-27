@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
-use lukas::{
+use marmelade_compiler::{
     compiler::{Backend, Compiler},
     source_map,
     typer::Elaborated,
@@ -18,7 +18,7 @@ fn compiler(source: &str) -> Compiler {
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: PathBuf::from(source),
         backend: Backend::Scheme,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,
@@ -29,7 +29,9 @@ fn compiler(source: &str) -> Compiler {
 /// Every symbol, rendered -- the whole elaborated table, in a form two runs can be
 /// compared by. `Debug` on the typed tree covers the inferred types, so a warm run
 /// that got a type wrong shows up here.
-fn rendered(symbols: &lukas::phase::SymbolTable<lukas::typer::Types>) -> BTreeMap<String, String> {
+fn rendered(
+    symbols: &marmelade_compiler::phase::SymbolTable<marmelade_compiler::typer::Types>,
+) -> BTreeMap<String, String> {
     symbols
         .symbols
         .iter()

@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use lukas::compiler::{Backend, Compiler};
+use marmelade_compiler::compiler::{Backend, Compiler};
 
 #[test]
 fn strict_io_opens_user_defined_composition_by_structure() {
@@ -38,7 +38,7 @@ start :: Int -> Int := λlimit.
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: dir,
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

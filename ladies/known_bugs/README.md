@@ -11,7 +11,7 @@ Add new cases as their own folder with a `Root.lady` whose header comment states
 Run one, or survey them all with `./ladies/known_bugs/run.sh`:
 
 ```
-cargo run -q --bin lukas -- --library ladies/stdlib --source ladies/known_bugs/hkt_sum_extract
+cargo run -q -p marmelade -- run ladies/known_bugs/hkt_sum_extract
 ```
 
 ## Cases living here

@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use lukas::compiler::{Backend, Compiler};
+use marmelade_compiler::compiler::{Backend, Compiler};
 
 #[test]
 fn perhaps_uses_zero_niche_and_nested_perhaps_falls_back_to_a_tag() {
@@ -9,7 +9,7 @@ fn perhaps_uses_zero_niche_and_nested_perhaps_falls_back_to_a_tag() {
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: PathBuf::from("ladies/lang/13_flat_sum_arrays"),
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,
@@ -88,7 +88,7 @@ start := λ_. step { State := Idle; Score := 1 }
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: dir,
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

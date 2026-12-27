@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use lukas::compiler::{Backend, Compiler, ExecutionProfile};
+use marmelade_compiler::compiler::{Backend, Compiler, ExecutionProfile};
 
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 
@@ -22,7 +22,7 @@ fn source_directory(name: &str, source: &str) -> PathBuf {
 fn compile(
     directory: &Path,
     profile: ExecutionProfile,
-) -> Result<(String, String), lukas::compiler::CompilationError> {
+) -> Result<(String, String), marmelade_compiler::compiler::CompilationError> {
     let profile_name = format!("{profile:?}");
     let output = directory.join(format!("{profile_name}.c"));
     let plan = directory.join(format!("{profile_name}.providers"));

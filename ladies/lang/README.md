@@ -9,7 +9,7 @@ is a hermetic, minimal reproduction.
 Run one:
 
 ```
-cargo run -q --bin lukas -- --library ladies/stdlib --source ladies/lang/03_recursion
+cargo run -q -p marmelade -- run ladies/lang/03_recursion
 ```
 
 Or the whole panel: `./ladies/lang/run.sh`. Each program prints a `##TC` sentinel then

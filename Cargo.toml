@@ -1,16 +1,25 @@
 [workspace]
 # The language server lives in its own crate so the compiler keeps its five
-# dependencies: nothing in `lukas` should have to build serde to compile a program.
+# dependencies: nothing in the compiler should have to build serde to compile a program.
 members = ["cli", "lsp", "toolchain"]
 # The Zed extension is a wasm component built against Zed's own API, not part of
 # this workspace's host build.
 exclude = ["editors/zed"]
 
-[package]
-name = "lukas"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-default-run = "lukas"
+
+[workspace.dependencies]
+# The versions are what a published crate asks for; here the paths decide.
+marmelade-compiler = { path = ".", version = "0.1.0" }
+marmelade-lsp = { path = "lsp", version = "0.1.0" }
+marmelade-toolchain = { path = "toolchain", version = "0.1.0" }
+
+[package]
+name = "marmelade-compiler"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
 backtrace = "0.3.76"

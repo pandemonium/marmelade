@@ -1,12 +1,16 @@
 [package]
+name = "marmelade-lsp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
 name = "lady-lsp"
-version = "0.1.0"
-edition = "2024"
+path = "src/main.rs"
 
 [dependencies]
-lady-toolchain = { path = "../toolchain" }
 lsp-server = "0.10.0"
 lsp-types = "0.97.0"
-lukas = { path = ".." }
+marmelade-compiler.workspace = true
+marmelade-toolchain.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

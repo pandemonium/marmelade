@@ -117,7 +117,7 @@ impl Server {
 /// A program directory of this test's own. Tests that share a fixed path in the
 /// temp directory collide when run in parallel.
 fn program_directory(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!("lady_lsp_{name}_{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("marmelade_lsp_{name}_{}", std::process::id()));
     fs::create_dir_all(&directory).expect("a program directory");
     directory
 }

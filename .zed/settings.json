@@ -1,5 +1,5 @@
 // In this repository the server is the one being worked on, not the installed one:
-//   cargo build --release -p lady-lsp
+//   cargo build --release -p marmelade-lsp
 {
   "lsp": {
     "lady-lsp": {

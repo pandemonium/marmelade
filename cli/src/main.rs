@@ -1,7 +1,7 @@
 //! `lady` -- the Marmelade toolchain as one command, usable from any directory.
 //!
-//! `mc` and `lukas` stay what they are: the compiler's own front doors, told
-//! explicitly where everything is. This one knows.
+//! `mc` stays what it is: the compiler's own front door, told explicitly where
+//! everything is. This one knows.
 
 mod native;
 mod project;
@@ -12,7 +12,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use lukas::compiler::CompilationError;
+use marmelade_compiler::compiler::CompilationError;
 use thiserror::Error;
 
 use project::Project;
@@ -85,7 +85,7 @@ pub enum Fault {
 }
 
 fn main() -> ExitCode {
-    lukas::trace::init();
+    marmelade_compiler::trace::init();
     match perform(Cli::parse().task) {
         Ok(code) => code,
         Err(fault) => {
@@ -126,7 +126,7 @@ fn perform(task: Task) -> Result<ExitCode, Fault> {
             })
         }
 
-        Task::Lsp => lady_lsp::run()
+        Task::Lsp => marmelade_lsp::run()
             .map(|()| ExitCode::SUCCESS)
             .map_err(|error| Fault::Other(error.to_string())),
     }

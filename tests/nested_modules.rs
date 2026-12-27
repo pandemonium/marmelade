@@ -9,7 +9,7 @@
 
 use std::{fs, path::PathBuf};
 
-use lukas::{
+use marmelade_compiler::{
     ast::{self, ROOT_MODULE_NAME, namer::QualifiedName},
     compiler::{self, Compiler},
     parser::IdentifierPath,
@@ -30,7 +30,7 @@ fn eval_tree(test_name: &str, files: &[(&str, &str)]) -> Result<String, String> 
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: dir,
         backend: compiler::Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

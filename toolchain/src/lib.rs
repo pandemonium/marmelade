@@ -4,7 +4,7 @@
 //! them the first time they are needed. They have to be real files: the C compiler
 //! wants paths, and so does an editor going to a library definition.
 //!
-//! This is a crate of its own rather than part of `lukas` so that editing a library
+//! This is a crate of its own rather than part of the compiler so that editing a library
 //! module does not recompile the compiler.
 
 use std::{
@@ -147,7 +147,8 @@ mod tests {
     use std::thread;
 
     fn scratch(name: &str) -> PathBuf {
-        let directory = env::temp_dir().join(format!("lady_toolchain_{name}_{}", process::id()));
+        let directory =
+            env::temp_dir().join(format!("marmelade_toolchain_{name}_{}", process::id()));
         let _ = fs::remove_dir_all(&directory);
         directory
     }

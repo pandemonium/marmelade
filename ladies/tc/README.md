@@ -6,10 +6,10 @@ depends only on builtins (`print_endline`, `prim_show`, arithmetic/comparison, `
 /`Int`/`Text`) plus what it defines itself — so a failure localizes to one mechanism
 rather than to the stdlib.
 
-Run one through the interpreter (fast, no Chez needed):
+Run one:
 
 ```
-cargo run -q --bin lukas -- --library ladies/stdlib --source ladies/tc/03_monoid
+cargo run -q -p marmelade -- run ladies/tc/03_monoid
 ```
 
 Or run the whole panel: `./ladies/tc/run.sh`.

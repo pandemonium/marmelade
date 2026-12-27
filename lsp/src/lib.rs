@@ -64,7 +64,7 @@ const WARM_UP_GRACE: Duration = Duration::from_millis(300);
 
 use check::{Checker, Query, Request, SharedIndex, imported_module_members, speculate};
 use index::{Index, Kind, Matchable, Occurrence, Place, Sort};
-use lukas::{
+use marmelade_compiler::{
     ast::namer::QualifiedName,
     lexer::{BindingOperator, Keyword, SourceLocation},
     parser::ParseInfo,
@@ -719,7 +719,7 @@ fn answer(
                 else {
                     continue;
                 };
-                let at = lukas::lexer::SourceLocation {
+                let at = marmelade_compiler::lexer::SourceLocation {
                     row: place.row,
                     column: place.column,
                 };
@@ -2126,7 +2126,7 @@ fn renameable(
             .or_else(|| Some(at.binder(index, workspace)?.2)),
     }?;
 
-    let here = lukas::lexer::SourceLocation {
+    let here = marmelade_compiler::lexer::SourceLocation {
         row: at.exact.row,
         column: at.exact.column,
     };
@@ -2912,7 +2912,7 @@ fn signature_action(
 }
 
 /// Where a `use` belongs: under the last one, or at the top of the file.
-fn use_line(text: &str, module: &lukas::parser::IdentifierPath) -> TextEdit {
+fn use_line(text: &str, module: &marmelade_compiler::parser::IdentifierPath) -> TextEdit {
     let row = text
         .lines()
         .enumerate()
@@ -3012,7 +3012,7 @@ fn starts_upper(name: &str) -> bool {
 }
 
 fn span_of(place: &Place, text: &str) -> Range {
-    let at = lukas::lexer::SourceLocation {
+    let at = marmelade_compiler::lexer::SourceLocation {
         row: place.row,
         column: place.column,
     };

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use lady_toolchain::Toolchain;
+use marmelade_toolchain::Toolchain;
 
 use crate::uri;
 

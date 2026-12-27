@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use lady_toolchain::Toolchain;
-use lukas::compiler::{Backend, Compiler, ExecutionProfile};
+use marmelade_compiler::compiler::{Backend, Compiler, ExecutionProfile};
+use marmelade_toolchain::Toolchain;
 
 use crate::Fault;
 

@@ -7,7 +7,7 @@ prints a `##TC` sentinel followed by its results, and is verified to run.
 Run one:
 
 ```
-cargo run -q --bin lukas -- --library ladies/stdlib --source ladies/examples/09_pattern_matching
+cargo run -q -p marmelade -- run ladies/examples/09_pattern_matching
 ```
 
 Or the whole gallery: `./ladies/examples/run.sh`.

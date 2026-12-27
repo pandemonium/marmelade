@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use lukas::{
+use marmelade_compiler::{
     ast::{self, ROOT_MODULE_NAME, namer::QualifiedName},
     compiler::{self, Compiler},
     parser::IdentifierPath,

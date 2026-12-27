@@ -22,7 +22,7 @@ use lsp_types::{
     Diagnostic, DiagnosticSeverity, PublishDiagnosticsParams, Range,
     notification::{Notification as _, PublishDiagnostics},
 };
-use lukas::{
+use marmelade_compiler::{
     compiler::{Backend, CompilationError, Compiler, ExecutionProfile},
     lexer::SourceLocation,
     parser::{ParseError, Parsed},

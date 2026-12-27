@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use lukas::compiler::{Backend, Compiler};
+use marmelade_compiler::compiler::{Backend, Compiler};
 
 #[test]
 fn semantic_spine_rebuild_reuses_fresh_custom_constructor_nodes() {
@@ -53,7 +53,7 @@ start := λ_. first (normalize (grow 4))
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: dir.clone(),
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

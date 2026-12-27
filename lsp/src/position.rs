@@ -4,7 +4,7 @@
 //! and characters from zero, in UTF-16 code units. Every crossing goes through here.
 
 use lsp_types::{Position, Range};
-use lukas::lexer::SourceLocation;
+use marmelade_compiler::lexer::SourceLocation;
 
 /// A compiler span (1-based, counted in characters) as an LSP range (0-based,
 /// counted in UTF-16 code units). A node that recorded how far it reaches underlines

@@ -7,7 +7,7 @@
 
 use std::{path::PathBuf, time::Instant};
 
-use lukas::{
+use marmelade_compiler::{
     compiler::{Backend, Compiler},
     source_map,
     typer::Elaborated,
@@ -18,7 +18,7 @@ fn compiler(source: &str) -> Compiler {
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: PathBuf::from(source),
         backend: Backend::Scheme,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

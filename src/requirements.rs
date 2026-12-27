@@ -598,8 +598,10 @@ provider Dom_Node provides Dom requires Wasm_Node defines MARM_DOM_NODE sources 
             ]
         );
 
-        let plan =
-            std::env::temp_dir().join(format!("lukas-provider-plan-{}.txt", std::process::id()));
+        let plan = std::env::temp_dir().join(format!(
+            "marmelade-provider-plan-{}.txt",
+            std::process::id()
+        ));
         resolution.write_plan(&plan).unwrap();
         let plan = fs::read_to_string(plan).unwrap();
         assert!(plan.contains("managed-source /configuration/providers/dom-node.c"));

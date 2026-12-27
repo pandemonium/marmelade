@@ -30,7 +30,7 @@ The extension runs, in this order:
 It does not look for a server inside the open folder by itself: that would run a
 binary out of whatever happens to be open. This repository asks for its own in
 `.zed/settings.json` — `target/release/lady-lsp`, so build it first with
-`cargo build --release -p lady-lsp` — and Zed wants the folder trusted before it
+`cargo build --release -p marmelade-lsp` — and Zed wants the folder trusted before it
 starts that.
 
 The server finds the standard library itself: the one in a Marmelade checkout, if

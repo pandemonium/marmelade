@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use lukas::{
+use marmelade_compiler::{
     ast::{self, ROOT_MODULE_NAME, namer::QualifiedName},
     compiler::{Backend, Compiler},
     parser::IdentifierPath,
@@ -14,7 +14,7 @@ fn compiler_for(test_name: &str, source: &str) -> Compiler {
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: dir,
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,
@@ -146,7 +146,7 @@ fn mutable_array_deep_update_is_one_load_and_one_store_at_the_leaf_offset() {
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: PathBuf::from("ladies/lang/15_mutable_record_updates"),
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,
@@ -393,7 +393,7 @@ fn generic_record_update_fuses_when_the_selected_offset_is_fixed() {
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: PathBuf::from("ladies/lang/13_flat_sum_arrays"),
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

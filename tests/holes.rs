@@ -1,5 +1,5 @@
 //! Holes compile as ordinary polymorphic panic applications.
-use lukas::{
+use marmelade_compiler::{
     compiler::{Backend, Compiler},
     source_map,
 };
@@ -16,7 +16,7 @@ fn holes_fit_values_functions_and_arguments() {
         library_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ladies/stdlib"),
         source_path: directory.clone(),
         backend: Backend::Scheme,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

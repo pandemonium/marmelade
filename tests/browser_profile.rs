@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use lukas::compiler::{Backend, Compiler, ExecutionProfile};
+use marmelade_compiler::compiler::{Backend, Compiler, ExecutionProfile};
 
 fn browser_compiler(source_path: PathBuf, output: PathBuf) -> Compiler {
     Compiler {

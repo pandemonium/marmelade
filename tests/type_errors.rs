@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use lukas::compiler::{Backend, Compiler};
+use marmelade_compiler::compiler::{Backend, Compiler};
 
 fn compiler_for(test_name: &str, source: &str) -> Compiler {
     let dir = std::env::temp_dir().join(format!("lukas_type_error_{test_name}"));
@@ -11,7 +11,7 @@ fn compiler_for(test_name: &str, source: &str) -> Compiler {
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: dir,
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

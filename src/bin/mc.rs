@@ -1,8 +1,8 @@
 use clap::Parser;
-use lukas::compiler;
+use marmelade_compiler::compiler;
 
 fn main() {
-    lukas::trace::init();
+    marmelade_compiler::trace::init();
     tracing::info!("Marmelade Compiler v420");
 
     let compiler = compiler::Compiler::parse();

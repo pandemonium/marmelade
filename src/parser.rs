@@ -225,7 +225,7 @@ macro_rules! parser_name {
     }};
 }
 
-/// `lukas::parser::Parser<'_>::parse_expr_prefix::marker` -> `parse_expr_prefix`.
+/// `marmelade_compiler::parser::Parser<'_>::parse_expr_prefix::marker` -> `parse_expr_prefix`.
 /// Closures are transparent here: a fault raised inside one should still name the
 /// parse function that owns it.
 #[doc(hidden)]

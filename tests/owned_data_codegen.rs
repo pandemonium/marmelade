@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use lukas::compiler::{Backend, Compiler};
+use marmelade_compiler::compiler::{Backend, Compiler};
 
 fn generated_function<'a>(generated: &'a str, name: &str) -> &'a str {
     let marker = format!("Value {name}(");
@@ -102,7 +102,7 @@ start := λ_. first (branch_bump (bump (grow 4)) true) + deconstruct convert_and
         library_path: PathBuf::from("ladies/stdlib"),
         source_path: dir.clone(),
         backend: Backend::Native,
-        profile: lukas::compiler::ExecutionProfile::Host,
+        profile: marmelade_compiler::compiler::ExecutionProfile::Host,
         capability_config: None,
         provider_plan: None,
         requirements_report: None,

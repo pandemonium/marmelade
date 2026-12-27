@@ -10,7 +10,7 @@ use std::{
     process::Command,
 };
 
-use lukas::compiler::Compiler;
+use marmelade_compiler::compiler::Compiler;
 
 use crate::{Fault, project::Project};
 
@@ -131,7 +131,7 @@ fn hidden(path: &Path) -> bool {
 }
 
 /// What the compiler decided about capability providers; see
-/// `lukas::requirements::Resolution::write_plan`.
+/// `marmelade_compiler::requirements::Resolution::write_plan`.
 #[derive(Debug, Default, PartialEq)]
 struct ProviderPlan {
     defines: Vec<String>,
