@@ -1,0 +1,95 @@
+# A version tag builds `lady` for every platform, tries each build on a machine that
+# has neither Rust nor a checkout beside it, and leaves a *draft* release. Nobody can
+# see or download it until it is published by hand on GitHub.
+#
+# The Zed extension downloads these files by name: see `asset` in
+# editors/zed/src/lib.rs before renaming one.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15 }
+          # The oldest Ubuntu there is: a binary needs the glibc it was built with,
+          # or a newer one.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag names the version in Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          test "$GITHUB_REF_NAME" = "v$version"
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: rustup target add "$TARGET"
+      - run: cargo build --release --locked -p marmelade --target "$TARGET"
+      - run: |
+          mkdir package
+          cp "target/$TARGET/release/lady" LICENSE package/
+          python3 ci/third-party-notices.py "$TARGET" > package/THIRD-PARTY-NOTICES.txt
+          tar -czf "lady-$TARGET.tar.gz" -C package lady LICENSE THIRD-PARTY-NOTICES.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lady-${{ matrix.target }}
+          path: lady-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  try:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: lady-${{ matrix.target }}
+          path: download
+      - run: |
+          tar -xzf download/*.tar.gz -C download
+          ci/smoke.sh download/lady \
+            ladies/stdlib_tests/17_read_then_write \
+            ladies/examples/37_threads \
+            ladies/c_examples/01_foreign_function
+
+  draft:
+    needs: try
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - run: |
+          cd assets
+          sha256sum -- *.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --title "Marmelade $GITHUB_REF_NAME" --generate-notes \
+            -- *.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

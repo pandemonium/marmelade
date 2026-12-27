@@ -4,14 +4,30 @@ It supports System F with algebraic data types. Has pattern matching and string 
 
 ## Getting started
 
-From a checkout of this repository, once per machine (needs Rust, clang and
-[just](https://just.systems)):
+Marmelade runs on macOS and Linux. Building programs needs clang 18 or newer: on macOS
+`xcode-select --install` (Xcode 16.3 or later), on Linux your distribution's `clang`
+(Ubuntu 24.04, Debian 13, or later).
+
+The toolchain is one command, `lady`. Download it from the
+[latest release](https://github.com/pandemonium/marmelade/releases/latest) and put it
+somewhere on your `PATH`:
+
+```sh
+# aarch64-apple-darwin, x86_64-apple-darwin,
+# aarch64-unknown-linux-gnu or x86_64-unknown-linux-gnu
+platform=aarch64-apple-darwin
+curl -fsSL "https://github.com/pandemonium/marmelade/releases/latest/download/lady-$platform.tar.gz" |
+  tar -xz -C ~/.local/bin lady
+```
+
+Or build it from a checkout of this repository, which needs Rust 1.95 or newer and
+[just](https://just.systems):
 
 ```sh
 just install    # `lady` with cargo, and the Zed extension
 ```
 
-After that the checkout is not involved. In any directory:
+After that, in any directory:
 
 ```sh
 lady init       # Root.lady and .gitignore

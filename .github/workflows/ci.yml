@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: clang --version
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p marmelade
+      - name: Use lady outside the checkout
+        run: |
+          ci/smoke.sh target/release/lady \
+            ladies/stdlib_tests/17_read_then_write \
+            ladies/examples/37_threads \
+            ladies/c_examples/01_foreign_function
+
+  # The oldest Rust the manifests promise (`rust-version`).
+  oldest-rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --workspace --locked
+
+  # What the Zed registry would build, apart from the grammar.
+  zed-extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: rustup target add wasm32-wasip2
+      - run: cargo test --manifest-path editors/zed/Cargo.toml --locked
+      - run: cargo build --manifest-path editors/zed/Cargo.toml --locked --release --target wasm32-wasip2
