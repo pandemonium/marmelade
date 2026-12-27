@@ -101,7 +101,7 @@ module Tree_Set:
   insert :: ∀α. Ord α |- α -> Tree_Set α -> Tree_Set α := λa (Tree_Set map).
     Tree_Set (Tree_Map.insert a () map)
 
-  contains :: ∀α. α -> Tree_Set α -> Bool := λa (Tree_Set map).
+  contains :: ∀α. Ord α |- α -> Tree_Set α -> Bool := λa (Tree_Set map).
     Tree_Map.contains a map
 
   to_list :: ∀α. Tree_Set α -> List α := λ(Tree_Set map).

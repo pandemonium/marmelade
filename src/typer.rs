@@ -2376,7 +2376,8 @@ fn resolve_constraints(
     // The *wanted* (inferred) constraints need evidence, and the given (declared)
     // ones provide it: if a *proper supersignature* of a given covers the wanted, the
     // wanted is projected out of that given's parameter (`Ord α` given covers a
-    // wanted `Eq α`). A wanted no given covers is a parameter of its own.
+    // wanted `Eq α`). Any other wanted is an error: callers only pass dictionaries
+    // for what is declared. Layouts and the unknown types of holes are exempt.
     let mut params: Vec<Constraint> = Vec::new();
     let mut projections: Vec<(Constraint, Constraint, Vec<(usize, Type)>)> = Vec::new();
     for w in &wanted_parametric {
@@ -2393,6 +2394,14 @@ fn resolve_constraints(
                 params.push(g.clone());
             }
             projections.push((w.clone(), g, path));
+        } else if *w.name() != memory_layout_class()
+            && w.variables().is_subset(&protected_variables)
+        {
+            return Err(TypeError::UndeclaredConstraint {
+                name: symbol_name.clone(),
+                constraint: w.clone(),
+                underlying: tree.type_info().inferred_type.clone(),
+            });
         } else if !params.contains(w) {
             params.push(w.clone());
         }
@@ -3078,6 +3087,18 @@ pub enum TypeError {
         render::together([&constraint.constraint_type, underlying])[1],
     )]
     AmbiguousBodyConstraint {
+        name: namer::QualifiedName,
+        constraint: Constraint,
+        underlying: Type,
+    },
+
+    #[error(
+        "`{name}` needs `{0}`, but its type does not say so: `{1}`. \
+         Add `{0}` to its constraints.",
+        render::together([&constraint.constraint_type, underlying])[0],
+        render::together([&constraint.constraint_type, underlying])[1],
+    )]
+    UndeclaredConstraint {
         name: namer::QualifiedName,
         constraint: Constraint,
         underlying: Type,

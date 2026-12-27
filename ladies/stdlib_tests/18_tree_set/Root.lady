@@ -1,0 +1,12 @@
+use Stdlib.
+use Stdlib.Data.Tree.
+
+numbers :: Tree_Set Int :=
+  List.fold_left (λset n. Tree_Set.insert n set) Tree_Set.empty (Cons 2 (Cons 1 (Cons 3 (Cons 2 Nil))))
+
+start :: Int -> Unit := λ_.
+  print_endline "##TC"
+  print_endline "`Tree_Set.contains 1 numbers` `Tree_Set.contains 2 numbers` `Tree_Set.contains 3 numbers`"
+  print_endline "`Tree_Set.contains 0 numbers` `Tree_Set.contains 4 numbers`"
+  print_endline "`Tree_Set.length numbers`: `numbers`"
+  print_endline "`Tree_Set.contains "a" (Tree_Set.insert "a" Tree_Set.empty)`"

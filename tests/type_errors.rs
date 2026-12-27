@@ -96,6 +96,90 @@ start :: Int -> Unit := λ_. IO.unsafe_run_IO program
 }
 
 #[test]
+fn a_constraint_the_body_needs_must_be_declared() {
+    let cases = [
+        ("method", "Eq α", "f :: ∀α. α -> α -> Bool := λp q. eq p q"),
+        (
+            "operator",
+            "Ord α",
+            "f :: ∀α. α -> α -> Bool := λp q. p < q",
+        ),
+        (
+            "interpolation",
+            "Display α",
+            "f :: ∀α. α -> Text := λp. \"`p`\"",
+        ),
+        (
+            "function",
+            "Ord α",
+            "f :: ∀α. List α -> List α := λxs. List.sort xs",
+        ),
+        (
+            "premise_of_a_witness",
+            "Display α",
+            "f :: ∀α. α -> Text := λp. display (Cons p Nil)",
+        ),
+        (
+            "one_of_two",
+            "Display α",
+            "f :: ∀α. Ord α |- α -> α -> Text := λp q. if p < q then display p else display q",
+        ),
+    ];
+
+    for (case, needs, definition) in cases {
+        let diagnostic = rejects(
+            &format!("undeclared_constraint_{case}"),
+            &format!("use Stdlib.\n\n{definition}\n\nstart :: Int -> Unit := λ_. ()\n"),
+        );
+        assert!(
+            diagnostic.contains(&format!("`Root.f` needs `{needs}`")),
+            "{case}: {diagnostic}"
+        );
+        assert!(diagnostic.contains("Root.lady:3:"), "{case}: {diagnostic}");
+    }
+}
+
+#[test]
+fn a_witness_must_declare_the_premises_it_uses() {
+    let diagnostic = rejects(
+        "undeclared_premise",
+        r#"
+use Stdlib.
+
+Box ::= ∀α. Box α
+
+witness ∀α. Display (Box α) :=
+  { display := λ(Box a). display a
+  }
+
+start :: Int -> Unit := λ_. ()
+"#,
+    );
+    assert!(diagnostic.contains("needs `Display α`"), "{diagnostic}");
+}
+
+#[test]
+fn a_constraint_that_is_implied_or_inferred_need_not_be_declared() {
+    accepts(
+        "implied_or_inferred_constraint",
+        r#"
+use Stdlib.
+
+implied :: ∀α. Ord α |- α -> α -> Bool := λp q. p = q
+
+implied_in_a_list :: ∀α. Ord α |- α -> α -> Bool := λp q. Cons p Nil = Cons q Nil
+
+inferred := λp q. p < q
+
+inferred_in_a_list := λp q. Cons p Nil = Cons q Nil
+
+start :: Int -> Unit := λ_.
+  print_endline "`implied 1 1` `implied_in_a_list 1 1` `inferred 1 2` `inferred_in_a_list 1 1`"
+"#,
+    );
+}
+
+#[test]
 fn coproduct_pattern_against_function_is_a_located_type_error() {
     let source = r#"
 Box ::= Box Int
