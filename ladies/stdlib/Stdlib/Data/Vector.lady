@@ -181,7 +181,7 @@ module Vector:
     let* state = get_vector_state vec in
     if truncate_by >= 0 then
       if truncate_by < state.Length then
-        let* _ = Vector_State.clear_range truncate_by (state.Length - 1) state in
+        let* _ = Vector_State.clear_range truncate_by state.Length state in
         put_vector_state { state: Length := truncate_by } vec
       else
         pure ()
@@ -251,7 +251,7 @@ module Vector:
       pop vec
     else
       pure Nope
-
+(*
   insert :: ∀α. Int -> α -> Vector α -> IO (Perhaps Unit) :=
     λ_ _ _. omg_wtf_bbq "Vector.insert is not implemented"
 
@@ -292,4 +292,4 @@ module Vector:
     λ_ _. omg_wtf_bbq "Vector.for_each is not implemented"
 
   fold_io :: ∀α β. (β -> α -> IO β) -> β -> Vector α -> IO β :=
-    λ_ _ _. omg_wtf_bbq "Vector.fold_io is not implemented"
+    λ_ _ _. omg_wtf_bbq "Vector.fold_io is not implemented" *)

@@ -19,19 +19,19 @@ Buffer_Error ::= Out_of_range
 witness From Bytes (Perhaps Int) :=
   { from := λbs.
       let length = Bytes.length bs in
-      print_endline "from: length `length`"
       let zero = Int.of_char '0' in
       let nine = Int.of_char '9' in
       let compute = λacc i.
         if i < length then
           let digit = Bytes.get_u8 bs i in
-          if digit >= zero and digit <= nine then
-            compute (10 * acc + digit - zero) (i + 1)
-          else
-            Nope
-        else
-          This acc
-      in compute 0 0
+          if digit >= zero and digit <= nine
+            then compute (10 * acc + digit - zero) (i + 1)
+            else Nope
+        else This acc
+      in
+        if length > 0
+          then compute 0 0
+          else Nope
   }
 
 witness Display Read_Error :=
@@ -133,7 +133,7 @@ length   :: ∀e. Get e Int         := MkGet (λbs. pure (Bytes.length bs))
 empty :: ∀e. Get e Bool :=
   let* pos = position in
   let* len = length in
-  pure (pos < len)
+  pure (pos >= len)
 
 (* Read n bytes at the cursor as a zero-copy sub-view (slice + advance). *)
 take :: Int -> Get Read_Error Bytes := λn.

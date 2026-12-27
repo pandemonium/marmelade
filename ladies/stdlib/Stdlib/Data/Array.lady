@@ -86,11 +86,6 @@ module Mutable_Array:
     λfill new_length (Mutable source).
       IO.suspend (λ_. Mutable (raw_grow_with source new_length fill))
 
-  modify_unchecked :: ∀α. Mutable_Array α -> Int -> (α -> α) -> IO α := λ(Mutable array) index f.
-    let previous = raw_get_unchecked array index in
-    let element = f previous in
-    pure (raw_put_unchecked array index element)
-
   modify_at :: ∀α. Memory_Layout α |- Mutable_Array α -> Int -> (α -> α) -> IO Unit := λ(Mutable array) index f.
     IO.suspend (λ_.
       let previous = raw_get_unchecked array index in
@@ -100,7 +95,7 @@ module Mutable_Array:
   fill_range :: ∀α. Mutable_Array α -> Int -> Int -> α -> IO Unit := λ(Mutable array) start count element.
     let end = start + count in
     let loop = λi.
-      if i <= end then
+      if i < end then
         raw_set_unchecked array i element
         loop (1 + i)
       else ()

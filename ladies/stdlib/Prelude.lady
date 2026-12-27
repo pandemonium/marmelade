@@ -233,20 +233,22 @@ module Bytes:
     Bytes (raw_sub s n (raw_slice_len s - n))
 
   drop_while :: Bytes -> (Int -> Bool) -> Bytes := λbytes p.
+    let len = length bytes in
     let loop = λi.
-      if p (get_u8 bytes i)
-      then loop (1 + i)
-      else Bytes.slice bytes 0 i
+      if i < len and p (get_u8 bytes i)
+        then loop (1 + i)
+        else Bytes.slice bytes i (len - i)
     in loop 0
 
   take_while :: Bytes -> (Int -> Bool) -> Bytes :=
     λbytes. take_while' bytes 0
 
   take_while' :: Bytes -> Int -> (Int -> Bool) -> Bytes := λbytes offset p.
+    let len = length bytes in
     let loop = λi.
-      if p (get_u8 bytes i)
-      then loop (1 + i)
-      else Bytes.slice bytes offset (i - offset)
+      if i < len and p (get_u8 bytes i)
+        then loop (1 + i)
+        else Bytes.slice bytes offset (i - offset)
     in loop offset
 
   (* A single byte: `memchr`. `raw_position` returns -1 for "absent" (the C

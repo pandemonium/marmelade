@@ -194,8 +194,8 @@ fold_left :: ∀z α. (z -> α -> z) -> z -> List α -> z :=
       Cons a tail -> fold_left f (f z a) tail
     | Nil         -> z
 
-for_each :: ∀α. (α -> Unit) -> List α -> Unit := λf xs.
-  let _ = map f xs in ()
+for_each :: ∀α. (α -> Unit) -> List α -> Unit :=
+  λf. fold_left (λ_. f) ()
 
 map :: ∀α β. (α -> β) -> List α -> List β :=
   λf. fold_right (compose Cons f) Nil
