@@ -1,11 +1,11 @@
-(* A program's own top-level names replace the library's, inside the library.       *)
+(* FIXED regression guard for library name capture.                                *)
 (*                                                                                 *)
 (* Expected: 218 219                                                               *)
-(* Actual:   7 7. `Hash_Table` uses the `modify` below instead of the one from     *)
-(*           `Control.State`, so every key hashes to the seed.                     *)
+(* Before the fix: 7 7. `Hash_Table` used the `modify` below, so every key hashed  *)
+(* to the seed. It now finds `modify` through the imports inherited from Stdlib.   *)
 (*                                                                                 *)
-(* If the types don't fit, it is a type error inside the library instead:          *)
-(* `get := λx. x` is enough. So are `append`, `bind`, `eval`, `fold_right`,        *)
+(* When the captured types disagreed, the library failed to type-check. Other     *)
+(* affected names included `get`, `append`, `bind`, `eval`, `fold_right`,        *)
 (* `modify`, `next`, `pure` and `state`.                                           *)
 
 use Stdlib.

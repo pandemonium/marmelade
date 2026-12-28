@@ -1,5 +1,4 @@
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
@@ -40,7 +39,6 @@ impl phase::Phase for Named {
 
 pub type Expr = phase::Expr<Named>;
 
-type ParserSymbolTable = SymbolTable<ParseInfo, IdentifierPath, IdentifierPath>;
 pub type NamedSymbolTable = SymbolTable<ParseInfo, QualifiedName, Identifier>;
 pub type NamedSymbol = Symbol<ParseInfo, QualifiedName, Identifier>;
 
@@ -635,6 +633,14 @@ impl CoproductDeclarator<ParseInfo> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeRoot {
+    /// A file mounted by an enclosing module's `module X.` declaration.
+    Mounted,
+    /// The program root or a top-level module loaded through `use`.
+    Independent,
+}
+
 // Rename to Symbols? SymbolContext?
 #[derive(Debug, Clone)]
 pub struct SymbolTable<A, GlobalName, LocalId> {
@@ -650,16 +656,13 @@ pub struct SymbolTable<A, GlobalName, LocalId> {
     /// `module_imports`.
     pub base_imports: Vec<IdentifierPath>,
 
-    /// Per-module namespace opens, keyed by the module a `use` was written in. A name
-    /// in module M sees the opens of M and of the modules lexically enclosing it in the
-    /// *same file* (walking up to, and including, M's file root -- see `scope_roots`),
-    /// plus `base_imports`. So a `use` in `Root` does not leak into a library module.
+    /// Namespace opens, keyed by the module in which each `use` was written.
+    /// Mounted children inherit their parents' opens up to the independent root.
     pub module_imports: HashMap<IdentifierPath, Vec<IdentifierPath>>,
 
-    /// Modules that begin a fresh file/import scope: `Root` and every externally loaded
-    /// file (a `module X.` mount or a top-level load). Import inheritance stops here, so
-    /// a separate file never inherits its mount-ancestors' opens.
-    pub scope_roots: HashSet<IdentifierPath>,
+    /// Source file roots, distinguishing actual parents from the synthetic mount of
+    /// an independently loaded module under `Root`.
+    pub scope_roots: HashMap<IdentifierPath, ScopeRoot>,
 
     pub foreign_terms: Vec<ForeignTerm<GlobalName>>,
 
@@ -683,60 +686,41 @@ pub struct SymbolTable<A, GlobalName, LocalId> {
     pub declaration_sites: HashMap<SymbolName, ParseInfo>,
 }
 
-thread_local! {
-    /// The answer `active_imports` gives, per scope, for the duration of one
-    /// name-resolution pass.
-    ///
-    /// Every name in a module asks the same question, and answering it copies a
-    /// list of module paths -- for a program that opens the standard library,
-    /// dozens of them, thousands of times over. The answer depends only on the
-    /// `use` declarations, which are fixed before resolution starts and cannot
-    /// change while it runs; `resolve_names` empties this at the door.
-    static ACTIVE_IMPORTS: RefCell<HashMap<IdentifierPath, Rc<Vec<IdentifierPath>>>> =
-        RefCell::new(HashMap::default());
-
-    /// Name errors which an editor check is deliberately typing through. Ordinary
-    /// compilation leaves this as `None`, and therefore remains strict.
-    static RECOVERED_UNKNOWN_NAMES: RefCell<Option<Vec<Located<NameError>>>> =
-        const { RefCell::new(None) };
+struct NameResolver<'a> {
+    symbols: &'a phase::SymbolTable<Desugared>,
+    scope_cache: HashMap<IdentifierPath, Vec<IdentifierPath>>,
+    // Editor checks can report unknown terms while continuing to type-check.
+    recovered_unknown_names: Option<&'a mut Vec<Located<NameError>>>,
 }
 
 impl<A, GlobalName, LocalId> SymbolTable<A, GlobalName, LocalId> {
-    /// The namespace opens active for a name written in `scope`, most-recent first: the
-    /// opens of `scope` and of the modules enclosing it in the same file (up to and
-    /// including its file root), then the global `base_imports`. This is the local
-    /// namespace configuration -- a `use` in an unrelated file never appears here.
-    fn active_imports(&self, scope: &IdentifierPath) -> Rc<Vec<IdentifierPath>> {
-        if let Some(known) = ACTIVE_IMPORTS.with_borrow(|memo| memo.get(scope).cloned()) {
-            return known;
-        }
-
+    /// Search each file's enclosing modules first, then that file's visible opens.
+    /// A `module X.` supplies its mount parents as an implicit outer scope.
+    fn lookup_scopes(&self, scope: &IdentifierPath) -> Vec<IdentifierPath> {
+        let mut scopes = Vec::new();
         let mut opens = Vec::new();
         for module in prefix_chain(scope) {
             if let Some(local) = self.module_imports.get(&module) {
-                opens.extend(local.iter().rev().cloned());
+                for open in local.iter().rev() {
+                    // A use also brings in the target module's own opens, one level deep.
+                    if let Some(reexports) = self.module_imports.get(open) {
+                        opens.extend(reexports.iter().rev().cloned());
+                    }
+                    opens.push(open.clone());
+                }
             }
-            if self.scope_roots.contains(&module) {
+            let boundary = self.scope_roots.get(&module);
+            scopes.push(module);
+            if boundary.is_some() {
+                scopes.append(&mut opens);
+            }
+            if boundary == Some(&ScopeRoot::Independent) {
                 break;
             }
         }
-        // Re-export: opening a module also brings in what THAT module opened -- its
-        // public namespace. So `use Stdlib.` gives a consumer the prelude `Stdlib.lady`
-        // itself opens (Control/Data/State/...), without a `use` in one file leaking into
-        // an unrelated one. One level: a module re-exports its own opens, not its opens'
-        // opens.
-        let mut result = Vec::with_capacity(opens.len());
-        for open in opens {
-            if let Some(reexports) = self.module_imports.get(&open) {
-                result.extend(reexports.iter().rev().cloned());
-            }
-            result.push(open);
-        }
-        result.extend(self.base_imports.iter().rev().cloned());
-
-        let result = Rc::new(result);
-        ACTIVE_IMPORTS.with_borrow_mut(|memo| memo.insert(scope.clone(), result.clone()));
-        result
+        scopes.append(&mut opens);
+        scopes.extend(self.base_imports.iter().rev().cloned());
+        scopes
     }
 }
 
@@ -749,7 +733,7 @@ impl<A, TypeId, ValueId> Default for SymbolTable<A, TypeId, ValueId> {
             declaration_sites: HashMap::default(),
             base_imports: Vec::default(),
             module_imports: HashMap::default(),
-            scope_roots: HashSet::default(),
+            scope_roots: HashMap::default(),
             foreign_terms: Vec::default(),
             signatures: HashSet::default(),
             witnesses: HashSet::default(),
@@ -770,19 +754,42 @@ pub struct ForeignTerm<GlobalName> {
 }
 
 impl phase::SymbolTable<Desugared> {
+    // The global mount table remains available for explicitly qualified module
+    // paths such as Prelude.foo. A value's field projection alone cannot use it.
+    fn top_level_module_base(&self, path: &IdentifierPath) -> Option<IdentifierPath> {
+        let root = IdentifierPath::new(ROOT_MODULE_NAME);
+        (!path.tail.is_empty()
+            && self
+                .module_members
+                .contains_key(&root.clone().with_suffix(&path.head)))
+        .then_some(root)
+    }
+}
+
+impl NameResolver<'_> {
+    fn active_scopes(&mut self, scope: &IdentifierPath) -> &[IdentifierPath] {
+        if !self.scope_cache.contains_key(scope) {
+            self.scope_cache
+                .insert(scope.clone(), self.symbols.lookup_scopes(scope));
+        }
+        &self.scope_cache[scope]
+    }
+
     fn resolve_free_term_name(
-        &self,
+        &mut self,
         id: &IdentifierPath,
         semantic_scope: &IdentifierPath,
     ) -> Option<NameExpr> {
-        let search_space = self
+        let symbols = self.symbols;
+        let search_space = symbols
             .member_modules
             .get(&ModuleMember::Term(parser::Identifier::from_str(&id.head)))?;
 
-        let parents = prefix_chain(semantic_scope);
-
-        let imports = self.active_imports(semantic_scope);
-        let search_order = parents.chain(imports.iter().cloned());
+        let scopes = self.active_scopes(semantic_scope);
+        let search_order = scopes
+            .iter()
+            .cloned()
+            .chain(symbols.top_level_module_base(id));
 
         let resolved = search_order
             .filter(|m| search_space.contains(m))
@@ -798,7 +805,8 @@ impl phase::SymbolTable<Desugared> {
                 };
 
                 let name_expr = prefix_chain(&fully_qualified).find_map(|prefix| {
-                    self.module_members
+                    symbols
+                        .module_members
                         .contains_key(&prefix)
                         .then_some(NameExpr {
                             module_prefix: prefix.clone(),
@@ -807,7 +815,7 @@ impl phase::SymbolTable<Desugared> {
                         })
                 })?;
 
-                let names_a_real_member = self
+                let names_a_real_member = symbols
                     .member_modules
                     .get(&ModuleMember::Term(parser::Identifier::from_str(
                         name_expr.member.as_str(),
@@ -823,13 +831,13 @@ impl phase::SymbolTable<Desugared> {
                 // that is both a module and a constructor (e.g. `Bytes`, with a
                 // `module Bytes:` and a `Bytes` constructor) still resolves to its value,
                 // and signature-method members (no symbol, not a module) are unaffected.
-                let names_a_module = self.module_members.contains_key(
+                let names_a_module = symbols.module_members.contains_key(
                     &name_expr
                         .module_prefix
                         .clone()
                         .with_suffix(name_expr.member.as_str()),
                 );
-                let denotes_value = self
+                let denotes_value = symbols
                     .symbols
                     .contains_key(&SymbolName::Term(name_expr.qualified_name()));
                 let names_only_a_module = names_a_module && !denotes_value;
@@ -840,11 +848,11 @@ impl phase::SymbolTable<Desugared> {
 
         let qualified_name = resolved.qualified_name();
         let hidden = resolved.projections.is_empty()
-            && (self
+            && (symbols
                 .constructor_opacity
                 .get(&qualified_name)
                 .is_some_and(|opacity| !opacity.is_visible_from(semantic_scope))
-                || self
+                || symbols
                     .member_visibility
                     .get(&SymbolName::Term(qualified_name))
                     .is_some_and(|visibility| !visibility.is_visible_from(semantic_scope)));
@@ -853,20 +861,24 @@ impl phase::SymbolTable<Desugared> {
     }
 
     fn resolve_type_name(
-        &self,
+        &mut self,
         id: &IdentifierPath,
         pi: ParseInfo,
         semantic_scope: &IdentifierPath,
     ) -> Naming<QualifiedName> {
+        let symbols = self.symbols;
         let type_name = parser::Identifier::from_str(id.last());
         let member = ModuleMember::Type(type_name);
-        let search_space = self
+        let search_space = symbols
             .member_modules
             .get(&member)
             .ok_or_else(|| NameError::UnknownMember(member).at(pi))?;
 
-        let imports = self.active_imports(semantic_scope);
-        let mut search_order = prefix_chain(semantic_scope).chain(imports.iter().cloned());
+        let scopes = self.active_scopes(semantic_scope);
+        let mut search_order = scopes
+            .iter()
+            .cloned()
+            .chain(symbols.top_level_module_base(id));
 
         let resolved = search_order
             .find_map(|m| {
@@ -883,7 +895,7 @@ impl phase::SymbolTable<Desugared> {
 
         // A `foreign` type is private to its declaring module: reject a reference
         // from outside that module's subtree, even though the name resolves.
-        let private = self
+        let private = symbols
             .member_visibility
             .get(&SymbolName::Type(resolved.clone()))
             .is_some_and(|visibility| !visibility.is_visible_from(semantic_scope));
@@ -1103,11 +1115,8 @@ impl phase::SymbolTable<Parsed> {
                     (declarations, dir.join(decl.name.as_str()))
                 }
                 ModuleDeclarator::External(_) => {
-                    // A `module X.` mount is a separate file but the SAME crate as its
-                    // declaring parent, so it is not a scope root: it inherits opens up
-                    // the mount tree to the crate root (the top-level loaded module). Only
-                    // a top-level load (`ensure_top_level_loaded`) or `Root` cuts the
-                    // chain -- that is the crate boundary a `use` in `Root` cannot cross.
+                    self.scope_roots
+                        .insert(canonical.clone(), ScopeRoot::Mounted);
                     compiler.load_nested_module(dir, decl.name.as_str())?
                 }
             };
@@ -1311,8 +1320,8 @@ impl phase::SymbolTable<Parsed> {
         let canonical = root.with_suffix(head);
 
         if loaded.insert(canonical.clone()) {
-            // A top-level module is its own file, so it begins a fresh import scope.
-            self.add_scope_root(canonical.clone());
+            self.scope_roots
+                .insert(canonical.clone(), ScopeRoot::Independent);
             let (declarations, child_dir) = compiler.load_top_level_module(head)?;
             self.add_module_contents(
                 compiler,
@@ -1330,9 +1339,9 @@ impl phase::SymbolTable<Parsed> {
         path: &IdentifierPath,
         scope: &IdentifierPath,
     ) -> Option<IdentifierPath> {
-        let imports = self.active_imports(scope);
-        prefix_chain(scope)
-            .chain(imports.iter().cloned())
+        self.lookup_scopes(scope)
+            .into_iter()
+            .chain([IdentifierPath::new(ROOT_MODULE_NAME)])
             .find_map(|base| {
                 let candidate = IdentifierPath {
                     head: base.head.clone(),
@@ -1367,12 +1376,6 @@ impl phase::SymbolTable<Parsed> {
     /// Open `prefix` within `module` only (a `use` declaration's namespace effect).
     fn add_module_import(&mut self, module: IdentifierPath, prefix: IdentifierPath) {
         self.module_imports.entry(module).or_default().push(prefix);
-    }
-
-    /// Mark `module` as the root of a fresh file/import scope (import inheritance stops
-    /// walking up here).
-    fn add_scope_root(&mut self, module: IdentifierPath) {
-        self.scope_roots.insert(module);
     }
 
     pub fn import_compilation_unit(program: CompilationUnit<ParseInfo>) -> Compilation<Self> {
@@ -1413,7 +1416,9 @@ impl phase::SymbolTable<Parsed> {
         // GLOBAL open (a base import), not a `use` in `Root` -- otherwise library files,
         // which do not inherit `Root`'s opens, would not see it. Load it and open it for
         // everyone here (it was previously injected as a `use Prelude.` into `Root`).
-        symtab.add_scope_root(root.clone());
+        symtab
+            .scope_roots
+            .insert(root.clone(), ScopeRoot::Independent);
         let prelude = symtab.ensure_top_level_loaded(&program.compiler, "Prelude", &mut loaded)?;
         symtab.add_base_import(prelude);
 
@@ -1778,9 +1783,9 @@ impl DeBruijn {
 }
 
 impl phase::ConstraintExpression<Desugared> {
-    pub fn resolve_names(
+    fn resolve_names(
         &self,
-        symbols: &phase::SymbolTable<Desugared>,
+        resolver: &mut NameResolver<'_>,
         pi: ParseInfo,
         semantic_scope: &IdentifierPath,
     ) -> Naming<ConstraintExpression<ParseInfo, QualifiedName>> {
@@ -1792,19 +1797,19 @@ impl phase::ConstraintExpression<Desugared> {
 
         Ok(ConstraintExpression {
             annotation: *annotation,
-            class: symbols.resolve_type_name(class, pi, semantic_scope)?,
+            class: resolver.resolve_type_name(class, pi, semantic_scope)?,
             parameters: parameters
                 .iter()
-                .map(|te| te.resolve_names(symbols, pi, semantic_scope))
+                .map(|te| te.resolve_names(resolver, pi, semantic_scope))
                 .collect::<Naming<_>>()?,
         })
     }
 }
 
 impl phase::TypeSignature<Desugared> {
-    pub fn resolve_names(
+    fn resolve_names(
         &self,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         pi: ParseInfo,
         semantic_scope: &IdentifierPath,
     ) -> Naming<TypeSignature<ParseInfo, QualifiedName>> {
@@ -1818,24 +1823,24 @@ impl phase::TypeSignature<Desugared> {
             universal_quantifiers: universal_quantifiers.clone(),
             constraints: constraints
                 .iter()
-                .map(|ce| ce.resolve_names(symbols, pi, &semantic_scope))
+                .map(|ce| ce.resolve_names(resolver, pi, &semantic_scope))
                 .collect::<Naming<_>>()?,
-            body: body.resolve_names(symbols, pi, &semantic_scope)?,
+            body: body.resolve_names(resolver, pi, &semantic_scope)?,
             phase: PhantomData,
         })
     }
 }
 
 impl phase::TypeExpression<Desugared> {
-    pub fn resolve_names(
+    fn resolve_names(
         &self,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         pi: ParseInfo,
         semantic_scope: &IdentifierPath,
     ) -> Naming<TypeExpression<ParseInfo, QualifiedName>> {
         match self {
             Self::Constructor(a, name) => Ok(TypeExpression::Constructor(*a, {
-                symbols.resolve_type_name(name, pi, semantic_scope)?
+                resolver.resolve_type_name(name, pi, semantic_scope)?
             })),
 
             Self::Parameter(a, name) => Ok(TypeExpression::Parameter(*a, name.clone())),
@@ -1845,11 +1850,11 @@ impl phase::TypeExpression<Desugared> {
                 ApplyTypeExpr {
                     function: apply
                         .function
-                        .resolve_names(symbols, pi, semantic_scope)?
+                        .resolve_names(resolver, pi, semantic_scope)?
                         .into(),
                     argument: apply
                         .argument
-                        .resolve_names(symbols, pi, semantic_scope)?
+                        .resolve_names(resolver, pi, semantic_scope)?
                         .into(),
                     phase: PhantomData,
                 },
@@ -1858,7 +1863,7 @@ impl phase::TypeExpression<Desugared> {
             Self::ConfinementAscription(a, body, confinement) => {
                 Ok(TypeExpression::ConfinementAscription(
                     *a,
-                    body.resolve_names(symbols, pi, semantic_scope)?.into(),
+                    body.resolve_names(resolver, pi, semantic_scope)?.into(),
                     *confinement,
                 ))
             }
@@ -1869,11 +1874,11 @@ impl phase::TypeExpression<Desugared> {
                     capture: arrow.capture.clone(),
                     domain: arrow
                         .domain
-                        .resolve_names(symbols, pi, semantic_scope)?
+                        .resolve_names(resolver, pi, semantic_scope)?
                         .into(),
                     codomain: arrow
                         .codomain
-                        .resolve_names(symbols, pi, semantic_scope)?
+                        .resolve_names(resolver, pi, semantic_scope)?
                         .into(),
                 },
             )),
@@ -1884,7 +1889,7 @@ impl phase::TypeExpression<Desugared> {
                     tuple
                         .0
                         .iter()
-                        .map(|te| te.resolve_names(symbols, pi, semantic_scope))
+                        .map(|te| te.resolve_names(resolver, pi, semantic_scope))
                         .collect::<Naming<_>>()?,
                 ),
             )),
@@ -1893,22 +1898,22 @@ impl phase::TypeExpression<Desugared> {
 }
 
 impl phase::Expr<Desugared> {
-    pub fn resolve_names(
+    fn resolve_names(
         &self,
-        symbols: &phase::SymbolTable<Desugared>,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<Expr> {
-        self.resolve(&mut DeBruijn::default(), symbols, semantic_scope)
+        self.resolve(&mut DeBruijn::default(), resolver, semantic_scope)
     }
 
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &phase::SymbolTable<Desugared>,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<Expr> {
         match self {
-            Self::Variable(pi, name) => resolve_name(*pi, names, symbols, semantic_scope, name),
+            Self::Variable(pi, name) => resolve_name(*pi, names, resolver, semantic_scope, name),
 
             Self::InvokeBridge(pi, bridge) => Ok(Expr::InvokeBridge(*pi, bridge.clone())),
 
@@ -1916,33 +1921,33 @@ impl phase::Expr<Desugared> {
 
             Self::RecursiveLambda(pi, node) => Ok(Expr::RecursiveLambda(
                 *pi,
-                node.resolve(names, symbols, *pi, semantic_scope)?,
+                node.resolve(names, resolver, *pi, semantic_scope)?,
             )),
 
             Self::Lambda(pi, node) => Ok(Expr::Lambda(
                 *pi,
-                node.resolve(names, symbols, *pi, semantic_scope)?,
+                node.resolve(names, resolver, *pi, semantic_scope)?,
             )),
 
             Self::Apply(pi, node) => Ok(Expr::Apply(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::Let(pi, node) => Ok(Expr::Let(
                 *pi,
-                node.resolve(names, symbols, *pi, semantic_scope)?,
+                node.resolve(names, resolver, *pi, semantic_scope)?,
             )),
 
             Self::Record(pi, node) => Ok(Expr::Record(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::RecordUpdate(pi, node) => Ok(Expr::RecordUpdate(
                 *pi,
                 ast::RecordUpdate {
-                    base: node.base.resolve(names, symbols, semantic_scope)?.into(),
+                    base: node.base.resolve(names, resolver, semantic_scope)?.into(),
                     fields: node
                         .fields
                         .iter()
@@ -1952,7 +1957,7 @@ impl phase::Expr<Desugared> {
                                 path_at: field.path_at.clone(),
                                 indices: field.indices.clone(),
                                 arities: field.arities.clone(),
-                                value: field.value.resolve(names, symbols, semantic_scope)?.into(),
+                                value: field.value.resolve(names, resolver, semantic_scope)?.into(),
                             })
                         })
                         .collect::<Naming<Vec<_>>>()?,
@@ -1962,44 +1967,47 @@ impl phase::Expr<Desugared> {
 
             Self::Tuple(pi, node) => Ok(Expr::Tuple(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::Inject(pi, node) => Ok(Expr::Inject(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::Array(pi, node) => Ok(Expr::Array(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::Project(pi, node) => Ok(Expr::Project(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::Sequence(pi, node) => Ok(Expr::Sequence(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::Deconstruct(pi, node) => Ok(Expr::Deconstruct(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
-            Self::If(pi, node) => Ok(Expr::If(*pi, node.resolve(names, symbols, semantic_scope)?)),
+            Self::If(pi, node) => Ok(Expr::If(
+                *pi,
+                node.resolve(names, resolver, semantic_scope)?,
+            )),
 
             Self::Interpolate(pi, node) => Ok(Expr::Interpolate(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::Ascription(pi, node) => Ok(Expr::Ascription(
                 *pi,
-                node.resolve(names, symbols, semantic_scope)?,
+                node.resolve(names, resolver, semantic_scope)?,
             )),
 
             Self::MakeClosure(pi, node) => Ok(Expr::MakeClosure(*pi, node.clone())),
@@ -2010,7 +2018,7 @@ impl phase::Expr<Desugared> {
 fn resolve_name(
     pi: ParseInfo,
     names: &mut DeBruijn,
-    symbols: &phase::SymbolTable<Desugared>,
+    resolver: &mut NameResolver<'_>,
     semantic_scope: &IdentifierPath,
     identifier_path: &IdentifierPath,
 ) -> Naming<Expr> {
@@ -2022,26 +2030,20 @@ fn resolve_name(
 
     // identier_path is a free term
     // Module1.ModuleN.term.projection1.projectionN
-    } else if let Some(path) = symbols.resolve_free_term_name(identifier_path, semantic_scope) {
+    } else if let Some(path) = resolver.resolve_free_term_name(identifier_path, semantic_scope) {
         Ok(path.into_projection(pi))
     } else {
-        let recovered = RECOVERED_UNKNOWN_NAMES.with_borrow_mut(|errors| {
-            let Some(errors) = errors.as_mut() else {
-                return false;
-            };
-            errors.push(NameError::UnknownName(identifier_path.clone()).at(pi));
-            true
-        });
-
-        if !recovered {
-            return Err(NameError::UnknownName(identifier_path.clone()).at(pi));
-        }
+        let error = NameError::UnknownName(identifier_path.clone()).at(pi);
+        let Some(errors) = &mut resolver.recovered_unknown_names else {
+            return Err(error);
+        };
+        errors.push(error);
 
         // `???` has exactly this shape. Resolving an unknown term to the same
         // polymorphic panic lets elaboration infer what the missing name would have
         // to be, while the collected NameError still keeps the program invalid.
         let panic_name = IdentifierPath::new("Prelude").with_suffix("omg_wtf_bbq");
-        let Some(panic) = symbols.resolve_free_term_name(&panic_name, semantic_scope) else {
+        let Some(panic) = resolver.resolve_free_term_name(&panic_name, semantic_scope) else {
             return Err(NameError::UnknownName(identifier_path.clone()).at(pi));
         };
         Ok(Expr::Apply(
@@ -2076,7 +2078,7 @@ impl phase::SelfReferential<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         pi: ParseInfo,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::SelfReferential<Named>> {
@@ -2084,7 +2086,7 @@ impl phase::SelfReferential<Desugared> {
             names.bind_and_then(own_name.clone(), |names, own_name| {
                 Ok(SelfReferential {
                     own_name,
-                    lambda: self.lambda.resolve(names, symbols, pi, semantic_scope)?,
+                    lambda: self.lambda.resolve(names, resolver, pi, semantic_scope)?,
                 })
             })
         } else {
@@ -2097,7 +2099,7 @@ impl phase::Lambda<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         pi: ParseInfo,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Lambda<Named>> {
@@ -2105,7 +2107,7 @@ impl phase::Lambda<Desugared> {
             names.bind_and_then(parameter, |names, parameter| {
                 Ok(Lambda {
                     parameter,
-                    body: self.body.resolve(names, symbols, semantic_scope)?.into(),
+                    body: self.body.resolve(names, resolver, semantic_scope)?.into(),
                 })
             })
         } else {
@@ -2118,17 +2120,17 @@ impl phase::Apply<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Apply<Named>> {
         Ok(Apply {
             function: self
                 .function
-                .resolve(names, symbols, semantic_scope)?
+                .resolve(names, resolver, semantic_scope)?
                 .into(),
             argument: self
                 .argument
-                .resolve(names, symbols, semantic_scope)?
+                .resolve(names, resolver, semantic_scope)?
                 .into(),
         })
     }
@@ -2138,18 +2140,18 @@ impl phase::Binding<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         pi: ParseInfo,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Binding<Named>> {
         if let Some(binder) = self.binder.try_as_simple() {
-            let bound = Rc::new(self.bound.resolve(names, symbols, semantic_scope)?);
+            let bound = Rc::new(self.bound.resolve(names, resolver, semantic_scope)?);
             names.bind_and_then(binder, |names, binder| {
                 Ok(Binding {
                     binder,
                     operator: self.operator,
                     bound: Rc::clone(&bound),
-                    body: self.body.resolve(names, symbols, semantic_scope)?.into(),
+                    body: self.body.resolve(names, resolver, semantic_scope)?.into(),
                 })
             })
         } else {
@@ -2162,7 +2164,7 @@ impl phase::Record<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Record<Named>> {
         Ok(Record {
@@ -2170,7 +2172,7 @@ impl phase::Record<Desugared> {
                 .fields
                 .iter()
                 .map(|(at, label, e)| {
-                    e.resolve(names, symbols, semantic_scope)
+                    e.resolve(names, resolver, semantic_scope)
                         .map(|e| (*at, label.clone(), e.into()))
                 })
                 .collect::<Naming<_>>()?,
@@ -2182,14 +2184,14 @@ impl phase::Tuple<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Tuple<Named>> {
         Ok(Tuple {
             elements: self
                 .elements
                 .iter()
-                .map(|e| e.resolve(names, symbols, semantic_scope).map(|e| e.into()))
+                .map(|e| e.resolve(names, resolver, semantic_scope).map(|e| e.into()))
                 .collect::<Naming<_>>()?,
         })
     }
@@ -2199,7 +2201,7 @@ impl phase::Injection<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Injection<Named>> {
         Ok(Injection {
@@ -2207,7 +2209,7 @@ impl phase::Injection<Desugared> {
             arguments: self
                 .arguments
                 .iter()
-                .map(|e| e.resolve(names, symbols, semantic_scope).map(|e| e.into()))
+                .map(|e| e.resolve(names, resolver, semantic_scope).map(|e| e.into()))
                 .collect::<Naming<_>>()?,
         })
     }
@@ -2217,14 +2219,14 @@ impl phase::Array<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Array<Named>> {
         Ok(Array {
             elements: self
                 .elements
                 .iter()
-                .map(|e| e.resolve(names, symbols, semantic_scope).map(|e| e.into()))
+                .map(|e| e.resolve(names, resolver, semantic_scope).map(|e| e.into()))
                 .collect::<Naming<_>>()?,
         })
     }
@@ -2234,13 +2236,13 @@ impl phase::Projection<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Projection<Named>> {
         Ok(Projection {
             base: self
                 .base
-                .resolve(names, symbols, semantic_scope)
+                .resolve(names, resolver, semantic_scope)
                 .map(|e| e.into())?,
             select: self.select.clone(),
         })
@@ -2251,17 +2253,17 @@ impl phase::Sequence<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Sequence<Named>> {
         Ok(Sequence {
             this: self
                 .this
-                .resolve(names, symbols, semantic_scope)
+                .resolve(names, resolver, semantic_scope)
                 .map(|e| e.into())?,
             and_then: self
                 .and_then
-                .resolve(names, symbols, semantic_scope)
+                .resolve(names, resolver, semantic_scope)
                 .map(|e| e.into())?,
         })
     }
@@ -2271,18 +2273,18 @@ impl phase::Deconstruct<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Deconstruct<Named>> {
         Ok(Deconstruct {
             scrutinee: self
                 .scrutinee
-                .resolve(names, symbols, semantic_scope)
+                .resolve(names, resolver, semantic_scope)
                 .map(|e| e.into())?,
             match_clauses: self
                 .match_clauses
                 .iter()
-                .map(|clause| clause.resolve(names, symbols, semantic_scope))
+                .map(|clause| clause.resolve(names, resolver, semantic_scope))
                 .collect::<Naming<_>>()?,
         })
     }
@@ -2292,21 +2294,21 @@ impl phase::IfThenElse<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::IfThenElse<Named>> {
         Ok(IfThenElse {
             predicate: self
                 .predicate
-                .resolve(names, symbols, semantic_scope)
+                .resolve(names, resolver, semantic_scope)
                 .map(|e| e.into())?,
             consequent: self
                 .consequent
-                .resolve(names, symbols, semantic_scope)
+                .resolve(names, resolver, semantic_scope)
                 .map(|e| e.into())?,
             alternate: self
                 .alternate
-                .resolve(names, symbols, semantic_scope)
+                .resolve(names, resolver, semantic_scope)
                 .map(|e| e.into())?,
         })
     }
@@ -2316,7 +2318,7 @@ impl phase::Interpolate<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Interpolate<Named>> {
         let Self(segments) = self;
@@ -2329,7 +2331,7 @@ impl phase::Interpolate<Desugared> {
                     }
 
                     ast::Segment::Expression(expr) => expr
-                        .resolve(names, symbols, semantic_scope)
+                        .resolve(names, resolver, semantic_scope)
                         .map(|e| ast::Segment::Expression(e.into())),
                 })
                 .collect::<Naming<_>>()?,
@@ -2341,7 +2343,7 @@ impl phase::TypeAscription<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::TypeAscription<Named>> {
         let TypeSignature {
@@ -2354,16 +2356,16 @@ impl phase::TypeAscription<Desugared> {
         Ok(TypeAscription {
             ascribed_tree: self
                 .ascribed_tree
-                .resolve(names, symbols, semantic_scope)?
+                .resolve(names, resolver, semantic_scope)?
                 .into(),
 
             type_signature: TypeSignature {
                 universal_quantifiers,
                 constraints: constraints
                     .into_iter()
-                    .map(|e| e.resolve_names(symbols, ParseInfo::default(), semantic_scope))
+                    .map(|e| e.resolve_names(resolver, ParseInfo::default(), semantic_scope))
                     .collect::<Naming<_>>()?,
-                body: body.resolve_names(symbols, ParseInfo::default(), semantic_scope)?,
+                body: body.resolve_names(resolver, ParseInfo::default(), semantic_scope)?,
                 phase,
             }
             .into(),
@@ -2375,7 +2377,7 @@ impl phase::MatchClause<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::MatchClause<Named>> {
         let Self {
@@ -2385,8 +2387,8 @@ impl phase::MatchClause<Desugared> {
         names.mark();
 
         let clause = MatchClause {
-            pattern: pattern.resolve(names, symbols, semantic_scope)?,
-            consequent: consequent.resolve(names, symbols, semantic_scope)?.into(),
+            pattern: pattern.resolve(names, resolver, semantic_scope)?,
+            consequent: consequent.resolve(names, resolver, semantic_scope)?.into(),
         };
 
         names.restore();
@@ -2402,7 +2404,7 @@ impl phase::Pattern<Desugared> {
     fn resolve(
         &self,
         names: &mut DeBruijn,
-        symbols: &ParserSymbolTable,
+        resolver: &mut NameResolver<'_>,
         semantic_scope: &IdentifierPath,
     ) -> Naming<phase::Pattern<Named>> {
         match self {
@@ -2410,7 +2412,7 @@ impl phase::Pattern<Desugared> {
                 *a,
                 ConstructorPattern {
                     constructor: Identifier::Free(
-                        symbols
+                        resolver
                             .resolve_free_term_name(&pattern.constructor, semantic_scope)
                             .ok_or_else(|| {
                                 NameError::UnknownName(pattern.constructor.clone()).at(*a)
@@ -2421,7 +2423,7 @@ impl phase::Pattern<Desugared> {
                     arguments: pattern
                         .arguments
                         .iter()
-                        .map(|arg| arg.resolve(names, symbols, semantic_scope))
+                        .map(|arg| arg.resolve(names, resolver, semantic_scope))
                         .collect::<Naming<_>>()?,
                 },
             )),
@@ -2432,7 +2434,7 @@ impl phase::Pattern<Desugared> {
                     elements: pattern
                         .elements
                         .iter()
-                        .map(|p| p.resolve(names, symbols, semantic_scope))
+                        .map(|p| p.resolve(names, resolver, semantic_scope))
                         .collect::<Naming<_>>()?,
                 },
             )),
@@ -2447,7 +2449,7 @@ impl phase::Pattern<Desugared> {
                             Ok((
                                 *at,
                                 field.clone(),
-                                pattern.resolve(names, symbols, semantic_scope)?,
+                                pattern.resolve(names, resolver, semantic_scope)?,
                             ))
                         })
                         .collect::<Naming<_>>()?,
@@ -2468,9 +2470,6 @@ impl phase::Pattern<Desugared> {
 }
 
 impl phase::SymbolTable<Desugared> {
-    // Move to namer.rs
-    // This does not need the symbols in any particular order, so long as all
-    // modules are known
     /// Resolve every declaration, and report every one that could not be.
     ///
     /// Declarations are independent: a name that does not resolve in one says
@@ -2480,7 +2479,18 @@ impl phase::SymbolTable<Desugared> {
     /// bad name, which is what keeps this to one error per thing broken rather than
     /// one per mention.
     pub fn resolve_names(self) -> Result<phase::SymbolTable<Named>, Vec<Located<NameError>>> {
-        ACTIVE_IMPORTS.with_borrow_mut(HashMap::clear);
+        self.resolve_names_with_recovery(None)
+    }
+
+    fn resolve_names_with_recovery(
+        self,
+        recovered_unknown_names: Option<&mut Vec<Located<NameError>>>,
+    ) -> Result<phase::SymbolTable<Named>, Vec<Located<NameError>>> {
+        let mut resolver = NameResolver {
+            symbols: &self,
+            scope_cache: HashMap::default(),
+            recovered_unknown_names,
+        };
 
         let mut failures = Vec::new();
 
@@ -2501,7 +2511,7 @@ impl phase::SymbolTable<Desugared> {
                     Symbol::Type(..) => None,
                 })
                 .unwrap_or_default();
-            match self.rename_symbol(site, symbol) {
+            match resolver.rename_symbol(site, symbol) {
                 Ok(renamed) => {
                     symbols.insert(id.clone(), renamed);
                 }
@@ -2518,7 +2528,7 @@ impl phase::SymbolTable<Desugared> {
                 .unwrap_or_default();
             match foreign
                 .type_signature
-                .resolve_names(&self, site, &foreign.name.module)
+                .resolve_names(&mut resolver, site, &foreign.name.module)
             {
                 Ok(type_signature) => foreign_terms.push(ForeignTerm {
                     name: foreign.name.clone(),
@@ -2533,15 +2543,7 @@ impl phase::SymbolTable<Desugared> {
             // In the order they are written, so the first one read is the first one
             // to fix -- symbols come out of a map in no order at all. Twice in one
             // place is one mistake.
-            failures.sort_by_key(|failure| {
-                let at = failure.parse_info;
-                (at.file, at.location.row, at.location.column)
-            });
-            failures.dedup_by(|left, right| {
-                left.parse_info.file == right.parse_info.file
-                    && left.parse_info.location == right.parse_info.location
-                    && left.error.to_string() == right.error.to_string()
-            });
+            sort_name_errors(&mut failures);
             return Err(failures);
         }
 
@@ -2568,16 +2570,8 @@ impl phase::SymbolTable<Desugared> {
     pub fn resolve_names_recovering_unknown_terms(
         self,
     ) -> Result<(phase::SymbolTable<Named>, Vec<Located<NameError>>), Vec<Located<NameError>>> {
-        RECOVERED_UNKNOWN_NAMES.with_borrow_mut(|slot| {
-            *slot = Some(Vec::new());
-        });
-
-        let resolved = self.resolve_names();
-        let mut recovered = RECOVERED_UNKNOWN_NAMES
-            .with_borrow_mut(Option::take)
-            .unwrap_or_default();
-
-        match resolved {
+        let mut recovered = Vec::new();
+        match self.resolve_names_with_recovery(Some(&mut recovered)) {
             Ok(symbols) => {
                 sort_name_errors(&mut recovered);
                 Ok((symbols, recovered))
@@ -2589,9 +2583,11 @@ impl phase::SymbolTable<Desugared> {
             }
         }
     }
+}
 
+impl NameResolver<'_> {
     fn rename_symbol(
-        &self,
+        &mut self,
         pi: ParseInfo,
         symbol: &phase::Symbol<Desugared>,
     ) -> Naming<phase::Symbol<Named>> {
@@ -2624,7 +2620,7 @@ impl phase::SymbolTable<Desugared> {
             Symbol::Type(symbol) => Ok(Symbol::Type({
                 let semantic_scope = &symbol.definition.qualified_name().module;
 
-                let resolve_record =
+                let mut resolve_record =
                     |record: &RecordSymbol<IdentifierPath>| -> Naming<RecordSymbol<QualifiedName>> {
                         Ok(RecordSymbol {
                             name: record.name.clone(),

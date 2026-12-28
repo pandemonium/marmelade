@@ -110,3 +110,72 @@ fn missing_module_file_is_a_load_error() {
         "expected a clear missing-module error naming `Gone`, got: {result:?}"
     );
 }
+
+#[test]
+fn mounted_file_resolves_its_own_imports_before_application_values() {
+    let files = [
+        (
+            "Root.lady",
+            "module Report.\n\
+             adjust :: Int -> Int := λn. n + 100\n\
+             start :: Int -> Int := λ_. adjust 10 + Report.total 10\n",
+        ),
+        (
+            "Report.lady",
+            "module Defaults:\n  adjust :: Int -> Int := λn. n + 1\n\
+             use Defaults.\n\
+             module Calculation:\n  compute :: Int -> Int := λn. adjust n\n\
+             total :: Int -> Int := Calculation.compute\n",
+        ),
+    ];
+    assert_eq!(eval_tree("term_scope", &files), Ok("121".to_string()));
+}
+
+#[test]
+fn mounted_file_inherits_its_parents_after_resolving_its_own_imports() {
+    let files = [
+        (
+            "Root.lady",
+            "use Report.\n\
+             alias Amount ::= Bool\n\
+             flag :: Amount := true\n\
+             start :: Int -> Int := λ_. if flag then Report.total else 0\n",
+        ),
+        (
+            "Report.lady",
+            "module Defaults:\n  alias Amount ::= Int\n  amount :: Amount := 11\n\
+             module Bonuses:\n  bonus :: Int := 10\n\
+             use Bonuses.\n\
+             alias Amount ::= Bool\n\
+             extra :: Int := 21\n\
+             module Details.\n\
+             total :: Int := Details.total\n",
+        ),
+        (
+            "Report/Details.lady",
+            "use Defaults.\n\
+             total :: Amount := Defaults.amount + extra + bonus\n",
+        ),
+    ];
+    assert_eq!(eval_tree("type_scope", &files), Ok("42".to_string()));
+}
+
+#[test]
+fn independently_loaded_module_does_not_inherit_the_application_scope() {
+    let files = [
+        (
+            "Root.lady",
+            "use Report.\n\
+             adjust :: Int -> Int := λn. n + 100\n\
+             start :: Int -> Int := λ_. Report.total\n",
+        ),
+        ("Report.lady", "total :: Int := adjust 10\n"),
+    ];
+    let result = eval_tree("independent_scope", &files);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.contains("Unknown name `adjust`")),
+        "expected the library reference to be unresolved, got: {result:?}"
+    );
+}

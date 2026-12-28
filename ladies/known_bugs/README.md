@@ -15,18 +15,44 @@ cargo run -q -p marmelade -- run ladies/known_bugs/library_name_capture
 
 ## Fix first
 
-1. `library_name_capture`: an ordinary program can break the library without an error.
-2. `list_stack_overflow`: crashes on input of a normal size.
-3. `div_by_zero`: gives a random number.
-4. `premised_witness_method`: no generic type can be made `Hashable`.
+1. `list_stack_overflow`: crashes on input of a normal size.
+2. `div_by_zero`: gives a random number.
+3. `premised_witness_method`: no generic type can be made `Hashable`.
 
 ## Open
+
+### Thread compiler state through callers
+
+**Large refactor.** Make the Rust compiler's state dependencies explicit. Give
+state to the phase or operation that owns its lifetime. Use a receiver for state
+the operation owns and parameters or return values for state that crosses calls
+and phases. Keep contexts focused so a function's signature shows what it needs.
+The cleanup covers thread-locals, mutable statics, and invocation-specific state
+held on broadly accessible compiler objects.
+
+- [Parser tracing](../../src/parser.rs#L327) stores a trace-depth counter. Remove
+  the dormant tracing scaffold or make any retained depth parser-owned.
+- [Source map](../../src/source_map.rs#L38) stores file IDs, the current file and
+  unsaved editor buffers. Give each compilation or speculative check its own
+  source context and pass it through parsing, incremental checking, diagnostic
+  rendering and editor indexing. Today each check manually resets the source map,
+  and the buffer overlay is restored only when the callback returns normally.
+  Verify that cached declarations, diagnostics and navigation still refer to the
+  correct files across successive checks and speculative queries.
+- [C code generation](../../src/codegen.rs#L316) uses thread-locals for placement,
+  ownership and worker analysis. Move analysis data onto the emission context and
+  keep temporary bindings scoped to the function, expression or loop that uses
+  them. Verify repeated emissions on the same thread and preserve the native
+  output and code-generation regression tests.
+- Fresh-name and ID generation also uses process-wide counters, including
+  [desugaring](../../src/ast/desugar.rs#L29) and [type inference](../../src/typer.rs#L5122).
+  Put each counter in the context that owns its namespace. Account for identities
+  carried into later checks by incremental elaboration when choosing that lifetime.
 
 ### Names and modules
 
 | Folder | Bug | What happens |
 |--------|-----|--------------|
-| `library_name_capture` | A program's own top-level names replace the library's, inside the library. `resolve_free_term_name` (`src/ast/namer.rs`) searches the enclosing modules before the `use`s, and `Root` encloses every library module. | Wrong results, or a type error inside the library |
 | `mutual_recursion` | Two top-level functions that call each other. | `undefined name Root.pong` |
 | `opaque_record_leak` | `opaque` does not hide the fields of a record from other modules. | Compiles |
 
@@ -66,6 +92,12 @@ cargo run -q -p marmelade -- run ladies/known_bugs/library_name_capture
 
 ## Fixed
 
+- **Library name capture** (`library_name_capture/`, kept as a guard) — a program's
+  top-level declarations could change which terms and types resolved inside the
+  library. A mounted file sees its parents after its own imports. An independently
+  loaded library has its own scope, even when its qualified path starts with
+  `Root`. The hash repro prints `218 219` with the application's `modify` still
+  in scope in `Root.lady`.
 - **Fixed since they were recorded** (all kept as guards): `prefix_operator` (`(-5)` works; `(+ 1)`
   and `(1, 2,)` are parse errors), `comment_between_decls`, `use_local_module`,
   `ladies/nested_deconstruct/`, and the false *not useful* in `ladies/lang/09_pattern_matching/`.
@@ -98,7 +130,7 @@ cargo run -q -p marmelade -- run ladies/known_bugs/library_name_capture
   type `f` instead of `f α`. Fixed by rebuilding the applied spine in that fallback. This
   is what unblocks `Fix`/`cata` and the whole recursion-schemes layer.
 - **Cyclic substitution in multi-clause `deconstruct`** (`functor_partial_multi_ctor/`,
-  fixed, but the program fails again: it defines `get`, see `library_name_capture`) —
+  now a passing guard) —
   elaborating a `Functor` witness for a *partially applied*,
   *multi-constructor* type (e.g. `Functor (Q a)` where `Q ::= ∀a r. MkQ1 a r | MkQ2 a r`)
   overflowed the stack in the typer. Each match clause normalizes the scrutinee to its
