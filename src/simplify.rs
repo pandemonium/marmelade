@@ -501,7 +501,13 @@ fn build_inlinables(
     }
 
     let budget = inline_budget();
-    let inlinable = |name: &QualifiedName, body: &phase::Expr<Types>| {
+    let mut initializers = InitializerEvaluator {
+        terms: terms.iter().copied().collect(),
+        values: HashMap::default(),
+        active: HashSet::default(),
+        fuel: 0,
+    };
+    let mut inlinable = |name: &QualifiedName, body: &phase::Expr<Types>| {
         // This public wrapper is a compiler-recognised diagnostic boundary. Keeping
         // the call intact preserves its caller's source annotation for codegen.
         if intrinsic::term(name)
@@ -516,7 +522,10 @@ fn build_inlinables(
         // Inlining it is what lets a `deconstruct` whose scrutinee is such a singleton
         // (e.g. an `Ordering` flowing out of `compare` after case-of-`if` commuting)
         // see a known constructor and collapse. So keep it regardless of `recursive`.
-        is_nullary_injection(body) || (within_budget(body, budget) && !unfold_hazard.contains(name))
+        is_nullary_injection(body)
+            || (within_budget(body, budget)
+                && !unfold_hazard.contains(name)
+                && (is_value(body) || initializers.can_repeat(name)))
     };
     let inlinables: Inlinables<_> = terms
         .iter()
@@ -530,11 +539,137 @@ fn build_inlinables(
     let leaf = leaf_safe_terms(&terms, &names);
     let leaf_inlinables = terms
         .iter()
-        .filter(|(name, body)| leaf.contains(*name) && inlinable(name, body))
-        .map(|(name, body)| ((*name).clone(), Rc::new((*body).clone())))
+        .filter(|(name, _)| leaf.contains(*name))
+        .filter_map(|(name, _)| Some(((*name).clone(), inlinables.get(*name)?.clone())))
         .collect();
 
     (inlinables, leaf_inlinables, recursive)
+}
+
+/// Prove that unfolding a global only rebuilds a value. Evaluate the eager
+/// portion symbolically, including known calls used to assemble deferred
+/// actions. Stop at closures and at any call whose body cannot be inspected.
+/// A failed proof leaves the global reference in place.
+struct InitializerEvaluator<'a> {
+    terms: HashMap<&'a QualifiedName, &'a phase::Expr<Types>>,
+    values: Inlinables<TypeInfo>,
+    active: HashSet<&'a QualifiedName>,
+    fuel: usize,
+}
+
+impl InitializerEvaluator<'_> {
+    fn can_repeat(&mut self, name: &QualifiedName) -> bool {
+        // A proof may encounter recursion or expensive pure computation.
+        self.fuel = INLINE_BUDGET;
+        self.global(name).is_some()
+    }
+
+    fn global(&mut self, name: &QualifiedName) -> Option<phase::Expr<Types>> {
+        if let Some(value) = self.values.get(name) {
+            return Some(value.as_ref().clone());
+        }
+        let (&name, &body) = self.terms.get_key_value(name)?;
+        if !self.active.insert(name) {
+            return None;
+        }
+        let value = self.evaluate(body.clone());
+        self.active.remove(name);
+        let value = value?;
+        self.values.insert(name.clone(), Rc::new(value.clone()));
+        Some(value)
+    }
+
+    fn evaluate(&mut self, expr: phase::Expr<Types>) -> Option<phase::Expr<Types>> {
+        self.fuel = self.fuel.checked_sub(1)?;
+        let evaluate = |this: &mut Self, tree: Tree<TypeInfo, Identifier>| {
+            this.evaluate(Rc::unwrap_or_clone(tree)).map(Rc::new)
+        };
+        Some(match expr {
+            Expr::Variable(info, Identifier::Free(name)) => {
+                // Reading an initialized global is safe even if computing
+                // its value during this proof would require an effect.
+                self.global(&name)
+                    .unwrap_or(Expr::Variable(info, Identifier::Free(name)))
+            }
+            Expr::Constant(..) | Expr::Lambda(..) => expr,
+            Expr::RecursiveLambda(..) => reduce_once(expr).1,
+            Expr::Ascription(_, ascription) => {
+                return self.evaluate(Rc::unwrap_or_clone(ascription.ascribed_tree));
+            }
+            Expr::Apply(info, Apply { function, argument }) => {
+                let function = evaluate(self, function)?;
+                let argument = evaluate(self, argument)?;
+                if !matches!(function.as_ref(), Expr::Lambda(..)) {
+                    return None;
+                }
+                let (_, applied) = reduce_once(Expr::Apply(info, Apply { function, argument }));
+                return self.evaluate(applied);
+            }
+            Expr::Let(_, binding) => {
+                let Identifier::Bound(level) = binding.binder else {
+                    return None;
+                };
+                let value = evaluate(self, binding.bound)?;
+                return self.evaluate(substitute_value(&binding.body, level, &value));
+            }
+            Expr::Sequence(_, sequence) => {
+                evaluate(self, sequence.this)?;
+                return self.evaluate(Rc::unwrap_or_clone(sequence.and_then));
+            }
+            Expr::If(_, branches) => {
+                let predicate = evaluate(self, branches.predicate)?;
+                let Expr::Constant(_, Literal::Bool(taken)) = predicate.as_ref() else {
+                    return None;
+                };
+                let branch = if *taken {
+                    branches.consequent
+                } else {
+                    branches.alternate
+                };
+                return self.evaluate(Rc::unwrap_or_clone(branch));
+            }
+            Expr::Project(info, mut projection) => {
+                projection.base = evaluate(self, projection.base)?;
+                return project_literal(&info, &projection);
+            }
+            Expr::Deconstruct(info, mut deconstruct) => {
+                deconstruct.scrutinee = evaluate(self, deconstruct.scrutinee)?;
+                if let Some(clause) = deconstruct.match_clauses.first()
+                    && let Pattern::Bind(_, Identifier::Bound(level)) = &clause.pattern
+                {
+                    return self.evaluate(substitute_value(
+                        &clause.consequent,
+                        *level,
+                        &deconstruct.scrutinee,
+                    ));
+                }
+                return self.evaluate(deconstruct_literal(&info, &deconstruct)?);
+            }
+            Expr::Tuple(info, mut tuple) => {
+                tuple.elements = tuple
+                    .elements
+                    .into_iter()
+                    .map(|tree| evaluate(self, tree))
+                    .collect::<Option<_>>()?;
+                Expr::Tuple(info, tuple)
+            }
+            Expr::Record(info, mut record) => {
+                for (_, _, field) in &mut record.fields {
+                    *field = evaluate(self, field.clone())?;
+                }
+                Expr::Record(info, record)
+            }
+            Expr::Inject(info, mut injection) => {
+                injection.arguments = injection
+                    .arguments
+                    .into_iter()
+                    .map(|tree| evaluate(self, tree))
+                    .collect::<Option<_>>()?;
+                Expr::Inject(info, injection)
+            }
+            _ => return None,
+        })
+    }
 }
 
 /// The set of terms that are *leaf-safe*: their body, once its leading parameter lambdas
@@ -2274,6 +2409,7 @@ fn is_value<A>(expr: &Expr<A, Identifier>) -> bool {
         Expr::Let(_, Binding { bound, body, .. }) => is_value(bound) && is_value(body),
         // Projecting a value is pure and terminating (reading a field of a record).
         Expr::Project(_, Projection { base, .. }) => is_value(base),
+        Expr::Ascription(_, ascription) => is_value(&ascription.ascribed_tree),
         _ => false,
     }
 }

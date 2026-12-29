@@ -22,6 +22,7 @@ fn generated_function<'a>(generated: &'a str, name: &str) -> &'a str {
 fn loop_hot_workers_inline_and_slices_borrow_until_they_escape() {
     let source = r#"
 use Stdlib.
+use Stdlib.Binary.
 
 hash_prime :: Int := 1099511628211
 
@@ -75,6 +76,24 @@ fake_hot :: Bytes -> Int -> Int := λbytes n.
     let view = Fake.Prelude.Bytes.raw_sub bytes 0 (Bytes.length bytes) in
     fake_hot view (n - 1)
 
+words :: Get Read_Error Int :=
+  let* left = u32_be in
+  let* right = u32_be in
+  pure (left + right)
+
+noisy_words :: Get Read_Error Int :=
+  let _ = print_endline "parser initialized" in words
+
+decode :: Bytes -> Int := λbytes.
+  deconstruct run_get words bytes into
+    Return total -> total
+  | Fault _      -> 0
+
+decode_noisy :: Bytes -> Int := λbytes.
+  deconstruct run_get noisy_words bytes into
+    Return total -> total
+  | Fault _      -> 0
+
 start := λ_. hot 2 0
 "#;
     let dir = std::env::temp_dir().join(format!("lukas_c_hot_loop_codegen_{}", std::process::id()));
@@ -94,6 +113,17 @@ start := λ_. hot 2 0
     .compiler_main()
     .expect("native code generation");
     let generated = fs::read_to_string(&output).unwrap();
+
+    let decode = generated_function(&generated, "Root_decode_worker");
+    assert!(decode.contains("raw_get_u32_be_worker"), "{decode}");
+    assert!(!decode.contains("Root_words"), "{decode}");
+
+    let decode_noisy = generated_function(&generated, "Root_decode_noisy_worker");
+    assert!(decode_noisy.contains("Root_noisy_words"), "{decode_noisy}");
+    assert!(
+        !decode_noisy.contains("parser initialized"),
+        "{decode_noisy}"
+    );
 
     let helper = generated_function(&generated, "Root_small_hash_worker");
     assert!(

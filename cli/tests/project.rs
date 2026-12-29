@@ -60,6 +60,26 @@ fn a_new_project_checks_and_runs() {
 }
 
 #[test]
+fn a_top_level_function_value_is_initialized_once() {
+    let scratch = Scratch::new("eager_function");
+    fs::write(
+        scratch.0.join("Root.lady"),
+        r#"
+ready :: Unit -> Bool := let _ = print_endline "initialized" in λ_. true
+
+start :: Int -> Unit := λ_.
+  let _ = if ready () then print_endline "first" else () in
+  if ready () then print_endline "second" else ()
+"#,
+    )
+    .expect("write project");
+
+    let ran = scratch.lady(&scratch.0, &["run"]);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    assert_eq!(ran.stdout, b"initialized\nfirst\nsecond\n");
+}
+
+#[test]
 fn init_leaves_an_existing_project_alone() {
     let scratch = Scratch::new("existing");
     let root = scratch.0.join("Root.lady");
