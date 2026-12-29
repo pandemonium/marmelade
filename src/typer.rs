@@ -1793,230 +1793,139 @@ impl phase::SymbolTable<Named> {
     /// been recovered as holes (see `elaborate_for_editor`).
     fn type_term(
         &self,
-        symbol: &TermSymbol<ParseInfo, namer::QualifiedName, Identifier>,
+        symbol: &TermSymbol<ParseInfo, QualifiedName, Identifier>,
         ctx: &mut TypingContext,
         recovering: bool,
     ) -> Typing<Typed> {
         tracing::debug!("{}, {}", symbol.name, symbol.body);
 
-        let qualified_name = symbol.name.clone();
+        let typed = self.infer_term_body(symbol, ctx)?;
+        typed.check_logical_operands(&ctx.types)?;
 
-        // Guarded value recursion: a non-lambda binding may name itself as long as
-        // the self-reference is deferred behind a lambda. Bind the name *before*
-        // inferring the body so the self-reference resolves. Witnesses keep their
-        // existing (lazy-dictionary) path untouched. A `RecursiveLambda`-valued
-        // binding carries its own name as a bound De Bruijn, so it classifies as
-        // `None` here and stays on the plain path below.
-        let expr = match (
-            self.witnesses.contains(&qualified_name),
-            classify_self_reference(&symbol.body, &qualified_name),
-        ) {
-            (false, SelfReference::Unguarded) => {
-                let pi = *symbol.body.annotation();
-                return Err(TypeError::UnguardedValueRecursion {
-                    name: qualified_name,
+        let scheme = match &symbol.type_signature {
+            Some(signature) => {
+                self.check_term_signature(symbol, signature, &typed, ctx, recovering)?
+            }
+            None => generalize_term(symbol, &typed, ctx)?,
+        };
+        tracing::trace!(">>> {} :: {}", symbol.name, scheme);
+        ctx.bind_free_term(symbol.name.clone(), scheme);
+
+        Ok(typed)
+    }
+
+    fn infer_term_body(
+        &self,
+        symbol: &TermSymbol<ParseInfo, QualifiedName, Identifier>,
+        ctx: &mut TypingContext,
+    ) -> Typing<Typed> {
+        // Witnesses use the dictionary elaboration path for self-reference.
+        if self.witnesses.contains(&symbol.name) {
+            return ctx.infer_expr(&symbol.body);
+        }
+
+        let pi = *symbol.body.annotation();
+        match classify_self_reference(&symbol.body, &symbol.name) {
+            SelfReference::None => ctx.infer_expr(&symbol.body),
+            SelfReference::Unguarded => Err(TypeError::UnguardedValueRecursion {
+                name: symbol.name.clone(),
+            }
+            .at(pi)),
+            SelfReference::Guarded => {
+                if let Some(signature) = &symbol.type_signature {
+                    // The declared scheme permits polymorphic self-calls.
+                    let scheme = signature.type_scheme(&HashMap::default(), ctx)?;
+                    ctx.bind_free_term(symbol.name.clone(), scheme);
+                    return ctx.infer_expr(&symbol.body);
                 }
-                .at(pi));
-            }
 
-            (false, SelfReference::Guarded) if symbol.type_signature.is_some() => {
-                // With a signature, self-calls may use the declared scheme
-                // (polymorphic recursion is sound because the user annotated it).
-                let signature = symbol.type_signature.as_ref().unwrap();
-                let scheme = signature.type_scheme(&HashMap::default(), ctx)?;
-                ctx.bind_free_term(qualified_name.clone(), scheme);
-                ctx.infer_expr(&symbol.body)?
-            }
-
-            (false, SelfReference::Guarded) => {
-                // No signature: monomorphic recursion. Bind a fresh metavariable
-                // for the self-reference, then reconcile it with the inferred type.
-                let pi = *symbol.body.annotation();
+                // For inferred recursion, the self-reference and body share one type.
                 let own = Type::fresh();
-                ctx.bind_free_term(
-                    qualified_name.clone(),
-                    TypeScheme::from_constant(own.clone()),
-                );
-                let expr = ctx.infer_expr(&symbol.body)?;
-                let unification = expr
+                ctx.bind_free_term(symbol.name.clone(), TypeScheme::from_constant(own.clone()));
+                let typed = ctx.infer_expr(&symbol.body)?;
+                let unification = typed
                     .tree
                     .type_info()
                     .inferred_type
-                    .unified_with(&own.apply(&expr.substitutions), &ctx.types)
+                    .unified_with(&own.apply(&typed.substitutions), &ctx.types)
                     .map_err(|e| e.at(pi))?;
-                expr.apply(&unification)
+                Ok(typed.apply(&unification))
             }
+        }
+    }
 
-            _ => ctx.infer_expr(&symbol.body)?,
-        };
+    fn check_term_signature(
+        &self,
+        symbol: &TermSymbol<ParseInfo, QualifiedName, Identifier>,
+        signature: &phase::TypeSignature<Named>,
+        typed: &Typed,
+        ctx: &TypingContext,
+        recovering: bool,
+    ) -> Typing<TypeScheme> {
+        let mut declared = signature.type_scheme(&HashMap::default(), ctx)?;
+        // Witnesses are verified on the separate dictionary-elaboration path.
+        if self.witnesses.contains(&symbol.name) {
+            return Ok(declared);
+        }
 
-        expr.check_logical_operands(&ctx.types)?;
+        let pi = *symbol.body.annotation();
+        let inferred = typed
+            .tree
+            .type_info()
+            .inferred_type
+            .apply(&typed.substitutions);
+        declared.reject_if_more_general_than(&inferred, &symbol.name, pi, ctx)?;
 
-        let scheme = if let Some(signature) = &symbol.type_signature {
-            let mut declared = signature.type_scheme(&HashMap::default(), ctx)?;
-            // Witnesses are verified on the separate dictionary-elaboration path.
-            if !self.witnesses.contains(&qualified_name) {
-                let inferred = expr
-                    .tree
-                    .type_info()
-                    .inferred_type
-                    .apply(&expr.substitutions);
-                let pi = *symbol.body.annotation();
-                declared.reject_if_more_general_than(&inferred, &qualified_name, pi, ctx)?;
-
-                // Surface signatures elide arrow capture indices. Checking the
-                // body solves those indices; retain that solution in the scheme
-                // registered for subsequent users instead of re-generalizing the
-                // unsolved placeholders from the parsed annotation.
-                let capture_solution = declared
-                    .underlying
-                    .unified_with(&inferred, &ctx.types)
-                    .map_err(|e| e.at(pi))?;
-                declared.underlying = declared.underlying.apply(&Substitutions::with_confinements(
-                    (*capture_solution.confinements).clone(),
-                ));
-                let declared_variables = declared.underlying.variables();
-                declared.quantifiers = declared
-                    .quantifiers
+        // Surface signatures elide arrow captures. Keep the captures solved
+        // by the body in the scheme later callers will use.
+        let capture_solution = declared
+            .underlying
+            .unified_with(&inferred, &ctx.types)
+            .map_err(|e| e.at(pi))?;
+        declared.underlying = declared.underlying.apply(&Substitutions::with_confinements(
+            (*capture_solution.confinements).clone(),
+        ));
+        let declared_variables = declared.underlying.variables();
+        declared.quantifiers = declared
+            .quantifiers
+            .iter()
+            .map(|quantifier| {
+                declared_variables
                     .iter()
-                    .map(|quantifier| {
-                        declared_variables
-                            .iter()
-                            .find(|variable| *variable == quantifier)
-                            .cloned()
-                            .unwrap_or_else(|| quantifier.clone())
-                    })
-                    .collect();
-                declared.confinement_quantifiers = declared.underlying.confinement_variables();
+                    .find(|variable| *variable == quantifier)
+                    .cloned()
+                    .unwrap_or_else(|| quantifier.clone())
+            })
+            .collect();
+        declared.confinement_quantifiers = declared.underlying.confinement_variables();
 
-                // `Memory_Layout` evidence is compiler-derived, so a surface
-                // signature need not repeat layout obligations introduced by an
-                // implementation detail such as calling `Hash_Table.lookup`.
-                // Nevertheless, an abstract layout cannot be manufactured inside
-                // the generic worker: it must become part of that worker's hidden
-                // dictionary ABI so concrete callers can supply and specialize it.
-                // Re-express the inferred constraints in the declared scheme's
-                // quantified variables before registering the enriched scheme.
-                let inferred_to_declared = inferred
-                    .unified_with(&declared.underlying, &ctx.types)
-                    .map_err(|e| e.at(pi))?;
-                let inferred_layouts = expr
-                    .constraints
-                    .apply(&expr.substitutions)
-                    .apply(&inferred_to_declared)
-                    .into_iter()
-                    .filter(|constraint| {
-                        *constraint.name() == memory_layout_class()
-                            && !constraint.variables().is_empty()
-                            && memory_layout_requires_parameter(constraint, &ctx.types)
-                    })
-                    .collect::<Vec<_>>();
-                declared.constraints = declared
-                    .constraints
-                    .union(ConstraintSet::from(inferred_layouts.as_slice()));
+        // Generic workers need callers to supply layout evidence. Re-express
+        // the compiler-derived obligations in the declared scheme's variables.
+        let inferred_to_declared = inferred
+            .unified_with(&declared.underlying, &ctx.types)
+            .map_err(|e| e.at(pi))?;
+        let inferred_constraints = typed.constraints.apply(&typed.substitutions);
+        let inferred_layouts = inferred_constraints
+            .apply(&inferred_to_declared)
+            .into_iter()
+            .filter(|constraint| {
+                *constraint.name() == memory_layout_class()
+                    && !constraint.variables().is_empty()
+                    && memory_layout_requires_parameter(constraint, &ctx.types)
+            })
+            .collect::<Vec<_>>();
+        declared.constraints = declared
+            .constraints
+            .union(ConstraintSet::from(inferred_layouts.as_slice()));
 
-                // Ambiguity: a quantified variable that occurs in the constraint
-                // context but nowhere in the declared type is fixed by nothing at a
-                // call site (there are no functional dependencies), so instance
-                // resolution leaves it -- and the dictionary it selects -- undetermined.
-                // Reject with a clear message rather than leaking a phantom dictionary
-                // parameter or wiring an arbitrary instance. E.g. `hash_with : ∀α
-                // factory h. … Hash_Stream_Factory factory h |- factory -> α -> Int`,
-                // where `h` appears only in the constraint.
-                let type_vars = declared.underlying.variables();
-                for constraint in declared.constraints.iter() {
-                    if constraint
-                        .constraint_type
-                        .variables()
-                        .iter()
-                        .any(|v| declared.quantifiers.contains(v) && !type_vars.contains(v))
-                    {
-                        return Err(TypeError::AmbiguousConstraint {
-                            name: qualified_name.clone(),
-                            constraint: constraint.clone(),
-                            underlying: declared.underlying.clone(),
-                        }
-                        .at(pi));
-                    }
-                }
-
-                // The same ambiguity, arising in the BODY. A variable-headed
-                // constraint on a type variable the binding's type does not
-                // mention can be discharged neither here (no witness matches a
-                // bare variable) nor by a caller (nothing at a call site names the
-                // variable). `resolve_constraints` would make it a dictionary
-                // parameter that no caller ever passes: `program :: IO Unit` using
-                // `List.sort (from [ 3; 1; 2 ])` compiled to a closure awaiting
-                // `Ord α` and `Display α`, and the program silently did nothing.
-                // Resolving `From (Array Int) (List α)` would pick `α := Int`, but
-                // only because one witness happens to match today -- the same guess
-                // the unannotated path refuses to make.
-                //
-                // Not while recovering for an editor. A hole -- `???`, or an unknown
-                // name recovered as one -- has a type nothing fixes by design, so a
-                // method applied to it always looks ambiguous here. Rejecting the
-                // term would cost the editor the types its hover and typed-hole
-                // actions are built from; no code is generated from that check.
-                let inferred_variables = inferred.variables();
-                for constraint in expr.constraints.apply(&expr.substitutions).iter() {
-                    if !recovering
-                        && constraint.is_parametric()
-                        && *constraint.name() != memory_layout_class()
-                        && constraint
-                            .variables()
-                            .iter()
-                            .any(|variable| !inferred_variables.contains(variable))
-                    {
-                        return Err(TypeError::AmbiguousBodyConstraint {
-                            name: qualified_name.clone(),
-                            constraint: constraint.clone(),
-                            underlying: declared.underlying.clone(),
-                        }
-                        .at(pi));
-                    }
-                }
-            }
-            declared
-        } else {
-            let mut inferred = expr.as_constrained_type().generalize(ctx).underlying;
-            // Ground constraints are discharged in this body. Keeping them in
-            // the registered scheme also makes callers pass dictionaries that
-            // the elaborated binding has no parameters for.
-            inferred
-                .constraints
-                .without(|constraint| constraint.variables().is_empty());
-            inferred.constraints = remove_inferred_supersignatures(inferred.constraints, ctx);
-
-            // An inferred constraint variable that does not occur in the value's
-            // public type cannot be fixed by any call site. Previously it became a
-            // hidden dictionary parameter absent from the entry point's apparent
-            // type, so native code read ordinary arguments as dictionaries (or
-            // simply returned before performing the program). Instance selection
-            // must not guess a type merely because one witness currently happens to
-            // match; without functional dependencies the program is ambiguous.
-            let type_variables = inferred.underlying.variables();
-            for constraint in inferred.constraints.iter() {
-                if constraint
-                    .variables()
-                    .iter()
-                    .any(|variable| !type_variables.contains(variable))
-                {
-                    return Err(TypeError::AmbiguousConstraint {
-                        name: qualified_name.clone(),
-                        constraint: constraint.clone(),
-                        underlying: inferred.underlying.clone(),
-                    }
-                    .at(*symbol.body.annotation()));
-                }
-            }
-
-            inferred
-        };
-
-        tracing::trace!(">>> {} :: {}", qualified_name, scheme);
-        ctx.bind_free_term(qualified_name.clone(), scheme.clone());
-
-        Ok(expr)
+        check_declared_term_constraints(
+            symbol,
+            &declared,
+            &inferred,
+            &inferred_constraints,
+            recovering,
+        )?;
+        Ok(declared)
     }
 
     pub fn elaborate_foreign_terms(&self, ctx: &mut TypingContext) -> Typing<()> {
@@ -2033,6 +1942,91 @@ impl phase::SymbolTable<Named> {
         }
         Ok(())
     }
+}
+
+fn check_declared_term_constraints(
+    symbol: &TermSymbol<ParseInfo, QualifiedName, Identifier>,
+    declared: &TypeScheme,
+    inferred: &Type,
+    inferred_constraints: &ConstraintSet,
+    recovering: bool,
+) -> Typing<()> {
+    let pi = *symbol.body.annotation();
+    // Callers can only resolve quantified variables that occur in the value's type.
+    let type_variables = declared.underlying.variables();
+    for constraint in declared.constraints.iter() {
+        if constraint
+            .constraint_type
+            .variables()
+            .iter()
+            .any(|v| declared.quantifiers.contains(v) && !type_variables.contains(v))
+        {
+            return Err(TypeError::AmbiguousConstraint {
+                name: symbol.name.clone(),
+                constraint: constraint.clone(),
+                underlying: declared.underlying.clone(),
+            }
+            .at(pi));
+        }
+    }
+
+    // A method applied to an editor hole has a type that nothing fixes.
+    // Keep the term available for hover and typed-hole actions in that case.
+    if recovering {
+        return Ok(());
+    }
+
+    // A variable-headed body constraint on an unmentioned variable would add
+    // a dictionary parameter that no caller supplies.
+    let inferred_variables = inferred.variables();
+    for constraint in inferred_constraints.iter() {
+        if constraint.is_parametric()
+            && *constraint.name() != memory_layout_class()
+            && constraint
+                .variables()
+                .iter()
+                .any(|variable| !inferred_variables.contains(variable))
+        {
+            return Err(TypeError::AmbiguousBodyConstraint {
+                name: symbol.name.clone(),
+                constraint: constraint.clone(),
+                underlying: declared.underlying.clone(),
+            }
+            .at(pi));
+        }
+    }
+    Ok(())
+}
+
+fn generalize_term(
+    symbol: &TermSymbol<ParseInfo, QualifiedName, Identifier>,
+    typed: &Typed,
+    ctx: &TypingContext,
+) -> Typing<TypeScheme> {
+    let mut scheme = typed.as_constrained_type().generalize(ctx).underlying;
+    // Ground constraints are discharged in this body, so callers supply
+    // dictionaries only for the remaining constraints.
+    scheme
+        .constraints
+        .without(|constraint| constraint.variables().is_empty());
+    scheme.constraints = remove_inferred_supersignatures(scheme.constraints, ctx);
+
+    let type_variables = scheme.underlying.variables();
+    for constraint in scheme.constraints.iter() {
+        if constraint
+            .variables()
+            .iter()
+            .any(|variable| !type_variables.contains(variable))
+        {
+            return Err(TypeError::AmbiguousConstraint {
+                name: symbol.name.clone(),
+                constraint: constraint.clone(),
+                underlying: scheme.underlying.clone(),
+            }
+            .at(*symbol.body.annotation()));
+        }
+    }
+    Ok(scheme)
 }
 
 /// Prefix for the hidden supersignature dictionary fields injected into a
