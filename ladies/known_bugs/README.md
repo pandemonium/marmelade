@@ -73,7 +73,6 @@ held on broadly accessible compiler objects.
 |--------|-----|--------------|
 | `div_by_zero` | `/` and `%` by zero are not checked. | A random number |
 | `premised_witness_method` | A witness with a premise, for a signature whose method has its own constraint: `Hashable α \|- Hashable (Box α)`. | Compiler panics in `discharge_constraints` (`src/typer.rs`) |
-| `strict_and_without_signature` | In a function without a type signature, `and` and `or` always run their right side. | Runs what it should skip |
 
 ### Standard library
 
@@ -92,6 +91,10 @@ held on broadly accessible compiler objects.
 
 ## Fixed
 
+- **Short-circuiting in inferred functions** (`strict_and_without_signature/`, kept
+  as a guard) — `and` and `or` require operands whose type resolves to `Bool` or
+  `Int` in the definition. Boolean uses short-circuit and integer uses evaluate
+  both operands.
 - **Library name capture** (`library_name_capture/`, kept as a guard) — a program's
   top-level declarations could change which terms and types resolved inside the
   library. A mounted file sees its parents after its own imports. An independently

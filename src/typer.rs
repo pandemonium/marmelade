@@ -1850,6 +1850,8 @@ impl phase::SymbolTable<Named> {
             _ => ctx.infer_expr(&symbol.body)?,
         };
 
+        expr.check_logical_operands(&ctx.types)?;
+
         let scheme = if let Some(signature) = &symbol.type_signature {
             let mut declared = signature.type_scheme(&HashMap::default(), ctx)?;
             // Witnesses are verified on the separate dictionary-elaboration path.
@@ -3012,6 +3014,15 @@ pub enum TypeError {
     #[error("{}", cannot_unify(lhs, rhs))]
     UnificationImpossible { lhs: Type, rhs: Type },
 
+    #[error(
+        "`{operator}` requires operands of type Bool or Int. Inferred operand type: {}.",
+        render::together([operand])[0]
+    )]
+    InvalidLogicalOperand {
+        operator: &'static str,
+        operand: Type,
+    },
+
     #[error("{}", infinite_type(param, ty))]
     InfiniteType { param: MetaVariable, ty: Type },
 
@@ -3455,6 +3466,47 @@ pub struct Typed {
 }
 
 impl Typed {
+    // Both operands have the same type as the result. Check it after inference
+    // has applied the surrounding context and before generalizing the binding.
+    fn check_logical_operands(&self, types: &TypeEnvironment) -> Result<(), Located<TypeError>> {
+        let mut result = Ok(());
+        self.tree.walk(&mut |expr| {
+            if result.is_err() {
+                return;
+            }
+            let Expr::Apply(info, outer) = expr else {
+                return;
+            };
+            let Expr::Apply(_, inner) = outer.function.as_ref() else {
+                return;
+            };
+            let Expr::Variable(operator_info, Identifier::Free(name)) = inner.function.as_ref()
+            else {
+                return;
+            };
+            if name.module().head != ast::BUILTIN_MODULE_NAME || !name.module().tail.is_empty() {
+                return;
+            }
+            let operator = match name.member().as_str() {
+                "and" => "and",
+                "or" => "or",
+                _ => return,
+            };
+            let operand = info.inferred_type.apply(&self.substitutions);
+            result = types
+                .normalize_alias(&operand)
+                .and_then(|normalized| {
+                    let operand = normalized.unwrap_or(operand);
+                    match operand {
+                        Type::Base(BaseType::Bool | BaseType::Int) => Ok(()),
+                        _ => Err(TypeError::InvalidLogicalOperand { operator, operand }),
+                    }
+                })
+                .map_err(|error| error.at(operator_info.parse_info));
+        });
+        result
+    }
+
     fn constant(tree: Expr) -> Self {
         Self {
             substitutions: Substitutions::default(),

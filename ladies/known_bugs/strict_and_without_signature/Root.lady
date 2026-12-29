@@ -1,13 +1,11 @@
-(* Without a type signature, `and` and `or` run their right side even when the     *)
-(* left side decides.                                                              *)
-(*                                                                                 *)
-(* Expected: false                                                                 *)
-(* Actual:   aborts with "right side ran"                                          *)
+(* Expected: false true. The operand ascriptions let both lambdas infer
+   Bool -> Bool without a function signature. *)
 
 use Stdlib.
 
-both := λa. a and omg_wtf_bbq "right side ran"
+both := λa. a and (omg_wtf_bbq "right side ran" :: Bool)
+either := λa. a or (omg_wtf_bbq "right side ran" :: Bool)
 
 start :: Int -> Unit := λ_.
   print_endline "##TC"
-  print_endline "`both false`"
+  print_endline "`both false` `either true`"

@@ -37,6 +37,51 @@ fn rejects(test_name: &str, source: &str) -> String {
 }
 
 #[test]
+fn logical_operators_require_concrete_bool_or_int_operands() {
+    for (name, operator, source) in [
+        (
+            "generalized_and",
+            "and",
+            "both := λa b. a and b\nstart := λ_. both true false\n",
+        ),
+        (
+            "generalized_local_or",
+            "or",
+            "start := λ_. let either = λa b. a or b in either 6 3\n",
+        ),
+        (
+            "universally_quantified_and",
+            "and",
+            "both :: ∀a. a -> a -> a := λa b. a and b\nstart := λ_. ()\n",
+        ),
+        ("float_or", "or", "start := λ_. 1.0 or 2.0\n"),
+    ] {
+        let error = compiler_for(name, source)
+            .check()
+            .expect_err("the invalid operand type must be rejected during checking");
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic.contains(&format!(
+                "`{operator}` requires operands of type Bool or Int"
+            )),
+            "{diagnostic}"
+        );
+    }
+
+    accepts(
+        "known_logical_operands",
+        r#"
+both :: Bool -> Bool -> Bool := λa b. a and b
+either := λa. a or true
+mask := λbits. bits and 3
+add_flag :: Int -> Int -> Int := λa b. a or b
+immediate := (λa b. a and b) true false
+start := λ_. ()
+"#,
+    );
+}
+
+#[test]
 fn inferred_constraint_variables_absent_from_the_public_type_are_ambiguous() {
     let diagnostic = rejects(
         "inferred_ambiguous_constraint",
