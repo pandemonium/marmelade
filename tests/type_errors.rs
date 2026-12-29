@@ -82,6 +82,108 @@ start := λ_. ()
 }
 
 #[test]
+fn tuple_elements_share_type_substitutions() {
+    for (name, source) in [
+        (
+            "tuple_infer_bool_then_int",
+            "start := λa. (a and true), (a or 1)\n",
+        ),
+        (
+            "tuple_infer_int_then_bool",
+            "start := λa. (a or 1), (a and true)\n",
+        ),
+        (
+            "tuple_check_bool_then_int",
+            "start :: ∀a. a -> (Bool, Int) := λa. (a and true), (a or 1)\n",
+        ),
+        (
+            "tuple_check_shared_element_type",
+            "start :: ∀a. Unit -> (a, a) := λ_. true, 1\n",
+        ),
+    ] {
+        let error = compiler_for(name, source)
+            .check()
+            .expect_err("the elements must agree on their shared type");
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("cannot unify"), "{diagnostic}");
+        assert!(diagnostic.contains("Bool"), "{diagnostic}");
+        assert!(diagnostic.contains("Int"), "{diagnostic}");
+    }
+
+    accepts(
+        "tuple_shares_bool_and_instantiates_generic_functions",
+        r#"
+both := λa. (a and true), (a or false)
+start := λ_. let same = λa. a in both (same true), same 1
+"#,
+    );
+}
+
+#[test]
+fn records_arrays_and_interpolation_share_type_substitutions() {
+    for (name, source) in [
+        (
+            "record_infer_conflicting_fields",
+            r#"
+Pair ::= { Flag :: Bool; Bits :: Int }
+start := λa. { Flag := a and true; Bits := a or 1 }
+"#,
+        ),
+        (
+            "record_check_conflicting_fields",
+            r#"
+Pair ::= { Flag :: Bool; Bits :: Int }
+start := λa. ({ Flag := a and true; Bits := a or 1 } :: Pair)
+"#,
+        ),
+        (
+            "record_update_conflicting_fields",
+            r#"
+Pair ::= { Flag :: Bool; Bits :: Int }
+base := { Flag := false; Bits := 0 }
+
+start := λa.
+  { base:
+      Flag := a and true
+      Bits := a or 1
+  }
+"#,
+        ),
+        (
+            "array_conflicting_elements",
+            "start := λa. [ (let _ = a and true in ()); (let _ = a or 1 in ()) ]\n",
+        ),
+        (
+            "array_unification_reaches_later_elements",
+            "start := λa. [ a; 1; (let _ = a and true in 0) ]\n",
+        ),
+        (
+            "interpolation_conflicting_segments",
+            "start := λa. \"`a and true` `a or 1`\"\n",
+        ),
+    ] {
+        let error = compiler_for(name, source)
+            .check()
+            .expect_err("the expressions must agree on their shared type");
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("cannot unify"), "{diagnostic}");
+        assert!(diagnostic.contains("Bool"), "{diagnostic}");
+        assert!(diagnostic.contains("Int"), "{diagnostic}");
+    }
+
+    accepts(
+        "records_arrays_and_interpolation_with_consistent_types",
+        r#"
+Pair ::= { Flag :: Bool; Bits :: Int }
+flags := λa. [ a and true; a or false ]
+pair := λa. { Flag := a and true; Bits := if a then 1 else 0 }
+label := λa. "`a and true` `a or false`"
+start := λ_. ()
+"#,
+    );
+}
+
+#[test]
 fn inferred_constraint_variables_absent_from_the_public_type_are_ambiguous() {
     let diagnostic = rejects(
         "inferred_ambiguous_constraint",

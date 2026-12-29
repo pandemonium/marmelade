@@ -6195,7 +6195,7 @@ impl TypingContext {
                 let mut constraints = ConstraintSet::default();
                 let mut subst = Substitutions::default();
                 let mut typed_fields = Vec::with_capacity(record_type.len());
-                let mut expected_types = Vec::with_capacity(record_type.len());
+                let mut ctx = self.clone();
 
                 let given = record
                     .fields
@@ -6224,9 +6224,9 @@ impl TypingContext {
                 for ((label_at, name, expr), (_, expected_scheme)) in
                     record.fields.iter().zip(record_type.fields())
                 {
-                    let expected_field_type = expected_scheme.instantiate();
-                    let typed = self.check_expr(&expected_field_type.underlying, expr)?;
-                    expected_types.push((name.clone(), expected_field_type.underlying.clone()));
+                    let expected_field_type = expected_scheme.apply(&subst).instantiate();
+                    let typed = ctx.check_expr(&expected_field_type.underlying, expr)?;
+                    ctx.substitute_mut(&typed.substitutions);
                     subst = subst.compose(&typed.substitutions);
 
                     // A method whose signature carries its own constraint (e.g.
@@ -6246,23 +6246,16 @@ impl TypingContext {
                     ));
                 }
 
-                // This is wrong - it must be a spine
-                //let type_info = pi
-                //    .with_inferred_type(Type::Record(RecordType::from_fields(&expected_types)))
-                //    .apply(&subst);
-
                 let type_info = pi.with_inferred_type(expected_type.clone());
+                let tree = Expr::Record(
+                    type_info,
+                    Record {
+                        fields: typed_fields,
+                    },
+                )
+                .apply(&subst);
 
-                Ok(Typed::computed(
-                    subst,
-                    constraints,
-                    Expr::Record(
-                        type_info,
-                        Record {
-                            fields: typed_fields,
-                        },
-                    ),
-                ))
+                Ok(Typed::computed(subst, constraints, tree))
             }
 
             //TypeStructure::Monotype(Type::Variable(..)) => {
@@ -6303,6 +6296,7 @@ impl TypingContext {
 
         let mut seen: Vec<Vec<parser::Identifier>> = Vec::new();
         let mut typed_fields = Vec::with_capacity(update.fields.len());
+        let mut ctx = self.apply(&substitutions);
         for field in &update.fields {
             let conflicts = seen.iter().any(|previous| {
                 previous == &field.path
@@ -6323,7 +6317,7 @@ impl TypingContext {
             let mut arities = Vec::with_capacity(field.path.len());
             let mut segment_types = Vec::with_capacity(field.path.len());
             for name in &field.path {
-                let structure = self
+                let structure = ctx
                     .expand_type_constructor(pi, &current.apply(&substitutions))?
                     .unwrap_or_else(|| TypeStructure::Monotype(current.apply(&substitutions)));
                 let TypeStructure::PolyRecord(record) = structure else {
@@ -6347,7 +6341,8 @@ impl TypingContext {
                 segment_types.push(current.clone());
             }
 
-            let typed = self.check_expr(&current.apply(&substitutions), &field.value)?;
+            let typed = ctx.check_expr(&current.apply(&substitutions), &field.value)?;
+            ctx.substitute_mut(&typed.substitutions);
             substitutions = substitutions.compose(&typed.substitutions);
             constraints = constraints
                 .apply(&substitutions)
@@ -6368,19 +6363,16 @@ impl TypingContext {
             });
         }
 
-        let result_type = base_type.apply(&substitutions);
-        Ok(Typed::computed(
-            substitutions,
-            constraints,
-            Expr::RecordUpdate(
-                pi.with_inferred_type(result_type),
-                ast::RecordUpdate {
-                    base: typed_base.tree.into(),
-                    fields: typed_fields,
-                    field_order: record_type.fields().map(|(name, _)| name.clone()).collect(),
-                },
-            ),
-        ))
+        let tree = Expr::RecordUpdate(
+            pi.with_inferred_type(base_type),
+            ast::RecordUpdate {
+                base: typed_base.tree.into(),
+                fields: typed_fields,
+                field_order: record_type.fields().map(|(name, _)| name.clone()).collect(),
+            },
+        )
+        .apply(&substitutions);
+        Ok(Typed::computed(substitutions, constraints, tree))
     }
 
     #[instrument]
@@ -6396,29 +6388,32 @@ impl TypingContext {
             .unwrap_or_else(|| TypeStructure::Monotype(expected_type.clone()));
 
         match normalized_type {
-            TypeStructure::Monotype(Type::Tuple(TupleType(elements))) => {
+            TypeStructure::Monotype(Type::Tuple(TupleType(elements)))
+                if elements.len() == tuple.elements.len() =>
+            {
                 let mut typed_elements = Vec::with_capacity(elements.len());
                 let mut substitutions = Substitutions::default();
+                let mut ctx = self.clone();
 
                 for (expr, expected) in tuple.elements.iter().zip(elements) {
-                    let typed_element = self.check_expr(&expected, expr)?;
+                    let typed_element = ctx.check_expr(&expected.apply(&substitutions), expr)?;
+                    ctx.substitute_mut(&typed_element.substitutions);
                     substitutions = substitutions.compose(&typed_element.substitutions);
-                    typed_elements.push(typed_element.tree.into());
+                    typed_elements.push(typed_element.tree);
                     constraints = constraints
                         .apply(&substitutions)
                         .union(typed_element.constraints.apply(&substitutions))
                 }
 
+                let elements = typed_elements
+                    .iter()
+                    .map(|element| element.apply(&substitutions).into())
+                    .collect();
                 let type_info = pi.with_inferred_type(expected_type.apply(&substitutions));
                 Ok(Typed::computed(
                     substitutions,
                     constraints,
-                    Expr::Tuple(
-                        type_info,
-                        Tuple {
-                            elements: typed_elements,
-                        },
-                    ),
+                    Expr::Tuple(type_info, Tuple { elements }),
                 ))
             }
 
@@ -6587,6 +6582,7 @@ impl TypingContext {
         let mut segs = vec![];
         let mut substitutions = Substitutions::default();
         let mut constraints = ConstraintSet::default();
+        let mut ctx = self.clone();
 
         for segment in segments {
             match segment {
@@ -6595,7 +6591,8 @@ impl TypingContext {
                     literal.clone(),
                 )),
                 Segment::Expression(expr) => {
-                    let typed_expr = self.infer_expr(expr)?;
+                    let typed_expr = ctx.infer_expr(expr)?;
+                    ctx.substitute_mut(&typed_expr.substitutions);
                     segs.push(ast::Segment::Expression(typed_expr.tree.into()));
                     substitutions = substitutions.compose(&typed_expr.substitutions);
                     constraints = constraints
@@ -7148,43 +7145,55 @@ impl TypingContext {
 
     #[instrument]
     fn infer_array(&mut self, pi: ParseInfo, array: &phase::Array<Named>) -> Typing {
-        if let Some(first_element) = array.elements.first() {
+        if let Some((first_element, remaining)) = array.elements.split_first() {
             let mut elements = Vec::with_capacity(array.elements.len());
+            let mut ctx = self.clone();
             let Typed {
                 mut substitutions,
                 mut constraints,
                 tree,
-            } = self.infer_expr(&first_element)?;
+            } = ctx.infer_expr(first_element)?;
+            ctx.substitute_mut(&substitutions);
+            let mut array_element_type = tree.type_info().inferred_type.apply(&substitutions);
+            elements.push(tree);
 
-            let mut array_element_type = tree.type_info().inferred_type.clone();
-            elements.push(tree.into());
-
-            for element in &array.elements[1..] {
-                let element = self.infer_expr(&element)?;
+            for element in remaining {
+                let element = ctx.infer_expr(element)?;
                 let unifier = array_element_type
-                    .unified_with(&element.tree.type_info().inferred_type, &self.types)
+                    .apply(&element.substitutions)
+                    .unified_with(
+                        &element
+                            .tree
+                            .type_info()
+                            .inferred_type
+                            .apply(&element.substitutions),
+                        &ctx.types,
+                    )
                     .map_err(|e| e.at(pi))?;
 
-                substitutions = substitutions
-                    .compose(&unifier)
-                    .compose(&element.substitutions);
-                constraints = constraints.union(element.constraints.apply(&substitutions));
+                let element_substitutions = element.substitutions.compose(&unifier);
+                ctx.substitute_mut(&element_substitutions);
+                substitutions = substitutions.compose(&element_substitutions);
+                constraints = constraints
+                    .apply(&substitutions)
+                    .union(element.constraints.apply(&substitutions));
 
-                array_element_type = array_element_type.apply(&substitutions);
-                elements.push(element.tree.apply(&substitutions).into());
+                array_element_type = array_element_type.apply(&element_substitutions);
+                elements.push(element.tree);
             }
 
+            let elements = elements
+                .iter()
+                .map(|element| element.apply(&substitutions).into())
+                .collect();
             Ok(Typed::computed(
                 substitutions,
                 constraints,
                 Expr::Array(
-                    pi.with_inferred_type(
-                        //Type::Array(array_element_type.into()),
-                        Type::application(
-                            Type::Constructor(QualifiedName::builtin("Array")),
-                            array_element_type,
-                        ),
-                    ),
+                    pi.with_inferred_type(Type::application(
+                        Type::Constructor(QualifiedName::builtin("Array")),
+                        array_element_type,
+                    )),
                     Array { elements },
                 ),
             ))
@@ -7204,9 +7213,11 @@ impl TypingContext {
         let mut substitutions = Substitutions::default();
         let mut fields = Vec::with_capacity(record.fields.len());
         let mut constraints = ConstraintSet::default();
+        let mut ctx = self.clone();
 
         for (label_at, label, initializer) in &record.fields {
-            let typed_field = self.infer_expr(initializer)?;
+            let typed_field = ctx.infer_expr(initializer)?;
+            ctx.substitute_mut(&typed_field.substitutions);
             fields.push((*label_at, label, typed_field.tree));
             substitutions = substitutions.compose(&typed_field.substitutions);
             constraints = constraints
@@ -7253,11 +7264,8 @@ impl TypingContext {
         let substitutions = substitutions.compose(&subst);
         let constraints = constraints.apply(&substitutions);
         let type_info = pi.with_inferred_type(type_constructor.make_spine().apply(&substitutions));
-        Ok(Typed::computed(
-            substitutions,
-            constraints,
-            Expr::Record(type_info, Record { fields }),
-        ))
+        let tree = Expr::Record(type_info, Record { fields }).apply(&subst);
+        Ok(Typed::computed(substitutions, constraints, tree))
     }
 
     #[instrument]
@@ -7463,12 +7471,17 @@ impl TypingContext {
         let mut substitutions = Substitutions::default();
         let mut typed_elements = Vec::with_capacity(elements.len());
         let mut constraints = ConstraintSet::default();
+        let mut ctx = self.clone();
 
         for element in elements {
-            let typed = self.infer_expr(element)?;
+            // Siblings share the types of their enclosing bindings.
+            let typed = ctx.infer_expr(element)?;
+            ctx.substitute_mut(&typed.substitutions);
             typed_elements.push(typed.tree);
             substitutions = substitutions.compose(&typed.substitutions);
-            constraints = constraints.union(typed.constraints.apply(&substitutions));
+            constraints = constraints
+                .apply(&substitutions)
+                .union(typed.constraints.apply(&substitutions));
         }
 
         let typed_elements = typed_elements
