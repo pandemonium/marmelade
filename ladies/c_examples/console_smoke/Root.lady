@@ -1,7 +1,8 @@
 (* A non-interactive exercise of Stdlib.Console: everything that can be checked
    without a terminal attached. Run under the panel, stdout is a pipe, so
-   `Console.supports_colour` is false and `Markup.render` must produce PLAIN text --
-   that is the property this program pins down. *)
+   `Console.supports_colour` is false, the default-colour queries return `Nope`, and
+   `Markup.render` must produce PLAIN text -- those are the properties this program
+   pins down. *)
 use Stdlib.
 use Stdlib.Console.
 
@@ -37,6 +38,12 @@ report :: Text -> Markup -> IO Unit := λlabel markup.
   let coloured = Markup.render Coloured markup in
   IO.output "`label`: plain=`plain` coloured=`visible coloured`"
 
+describe_default_colour :: Perhaps Colour -> Text := λanswer.
+  deconstruct answer into
+    This (Rgb red green blue) -> "rgb:`red`/`green`/`blue`"
+  | This _ -> "non-rgb"
+  | Nope -> "none"
+
 start :: Int -> Unit := λ_.
   IO.unsafe_run_IO
     (let* _ = IO.output "##TC" in
@@ -57,5 +64,7 @@ start :: Int -> Unit := λ_.
         let* _ = Console.in_alternate_screen (Console.write_plain_line "inside the alternate screen") in
         let* _ = Console.write_line (Markup.paint (Style.fg Magenta) "written through Console.write") in
         let* colour = Console.supports_colour in
+        let* foreground = Console.default_text_colour in
+        let* background = Console.default_background_colour in
         let* tty = Console.is_tty in
-        Console.write_plain_line "supports_colour=`colour` is_tty=`tty`"))
+        Console.write_plain_line "supports_colour=`colour` is_tty=`tty` defaults=`describe_default_colour foreground`,`describe_default_colour background`"))
