@@ -1,6 +1,14 @@
 use std::{fs, path::PathBuf};
 
-use marmelade_compiler::compiler::{Backend, Compiler};
+use marmelade_compiler::{
+    ast::{
+        ROOT_MODULE_NAME,
+        namer::{QualifiedName, SymbolName},
+    },
+    compiler::{Backend, CompilationError, Compiler},
+    parser::IdentifierPath,
+    typer::Elaborated,
+};
 
 fn compiler_for(test_name: &str, source: &str) -> Compiler {
     let dir = std::env::temp_dir().join(format!("lukas_type_error_{test_name}"));
@@ -764,6 +772,48 @@ fn a_missing_witness_is_named_as_a_constraint_is_written() {
         diagnostic.contains("no witness found for `Display Foo`"),
         "{diagnostic}"
     );
+}
+
+#[test]
+fn editor_keeps_independent_declarations_after_dictionary_errors() {
+    let compiler = compiler_for(
+        "editor_dictionary_errors",
+        r#"
+Foo ::= { Number :: Int }
+Bar ::= { Flag :: Bool }
+
+show_foo :: Foo -> Text := λfoo. "`foo`"
+caller :: Foo -> Text := λfoo. show_foo foo
+transitive_caller :: Foo -> Text := λfoo. caller foo
+show_bar :: Bar -> Text := λbar. "`bar`"
+
+start :: Int -> Int := λn. n
+"#,
+    );
+
+    let strict_error = compiler.check().expect_err("strict check must fail");
+    let CompilationError::TypeErrors(strict_errors) = strict_error else {
+        panic!("expected a type error, got {strict_error}");
+    };
+    assert_eq!(strict_errors.0.len(), 1, "{strict_errors}");
+    assert!(strict_errors.to_string().contains("no witness found"));
+
+    let program = compiler.parse_compilation_unit().expect("parse program");
+    let (editor, name_errors) = compiler
+        .check_for_editor(program, &Elaborated::default())
+        .expect("editor check returns a partial result");
+    assert!(name_errors.is_empty());
+    assert_eq!(editor.errors.0.len(), 2, "{:?}", editor.errors);
+    assert!(editor.reusable.is_none());
+
+    let has_term = |member| {
+        let name = QualifiedName::new(IdentifierPath::new(ROOT_MODULE_NAME), member);
+        editor.symbols.symbols.contains_key(&SymbolName::Term(name))
+    };
+    assert!(has_term("start"));
+    for member in ["show_foo", "show_bar", "caller", "transitive_caller"] {
+        assert!(!has_term(member), "the editor kept {member}");
+    }
 }
 
 #[test]
