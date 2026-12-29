@@ -80,6 +80,42 @@ start :: Int -> Unit := λ_.
 }
 
 #[test]
+fn integer_division_by_zero_reports_a_runtime_error() {
+    let scratch = Scratch::new("division_by_zero");
+    fs::write(
+        scratch.0.join("Root.lady"),
+        r#"
+start :: Int -> Unit := λ_.
+  let _ = print_endline "`10 / 3`, `10 % 3`" in
+  print_endline "`10 / 0`"
+"#,
+    )
+    .expect("write project");
+
+    let ran = scratch.lady(&scratch.0, &["run"]);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert_eq!(ran.stdout, b"3, 1\n");
+    assert_eq!(stderr(&ran), "runtime error: integer division by zero\n");
+}
+
+#[test]
+fn integer_remainder_by_zero_fails_even_when_the_branches_agree() {
+    let scratch = Scratch::new("remainder_by_zero");
+    fs::write(
+        scratch.0.join("Root.lady"),
+        r#"
+start :: Int -> Unit := λnow.
+  if 10 % (now - now) = 0 then () else ()
+"#,
+    )
+    .expect("write project");
+
+    let ran = scratch.lady(&scratch.0, &["run"]);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert_eq!(stderr(&ran), "runtime error: integer remainder by zero\n");
+}
+
+#[test]
 fn init_leaves_an_existing_project_alone() {
     let scratch = Scratch::new("existing");
     let root = scratch.0.join("Root.lady");

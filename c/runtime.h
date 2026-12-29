@@ -247,6 +247,7 @@ static inline const char *as_text(Value v)  { return (const char *)pointer_word(
 // allocation) entirely. The `builtin_*` closure values below remain for partial
 // application and higher-order use (e.g. passing `+` to a fold).
 bool val_eq(Value a, Value b);
+MARM_NORETURN MARM_COLD void integer_zero_divisor(const char *operation);
 // Int is the odd word `2n + 1`. Addition, subtraction, ordering, bitwise operations,
 // and negation are closed over that encoding, so do them directly instead of
 // repeatedly shifting out and restoring the tag. Unsigned word arithmetic also
@@ -256,8 +257,16 @@ static inline Value prim_sub(Value a, Value b) { return (Value){a.w - b.w + IMM_
 static inline Value prim_mul(Value a, Value b) {
     return (Value){(a.w - IMM_TAG) * (uint64_t)as_int(b) + IMM_TAG};
 }
-static inline Value prim_div(Value a, Value b) { return VInt(as_int(a) / as_int(b)); }
-static inline Value prim_mod(Value a, Value b) { return VInt(as_int(a) % as_int(b)); }
+static inline Value prim_div(Value a, Value b) {
+    int64_t divisor = as_int(b);
+    if (divisor == 0) integer_zero_divisor("division");
+    return VInt(as_int(a) / divisor);
+}
+static inline Value prim_mod(Value a, Value b) {
+    int64_t divisor = as_int(b);
+    if (divisor == 0) integer_zero_divisor("remainder");
+    return VInt(as_int(a) % divisor);
+}
 static inline Value prim_lt(Value a, Value b) { return VBool((int64_t)a.w < (int64_t)b.w); }
 static inline Value prim_gt(Value a, Value b) { return VBool((int64_t)a.w > (int64_t)b.w); }
 static inline Value prim_le(Value a, Value b) { return VBool((int64_t)a.w <= (int64_t)b.w); }

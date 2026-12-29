@@ -271,7 +271,7 @@ fn short_circuit(expr: Expr<TypeInfo, Identifier>) -> Expr<TypeInfo, Identifier>
     }
 }
 
-fn global_name(expr: &Expr<TypeInfo, Identifier>) -> Option<&QualifiedName> {
+fn global_name<A>(expr: &Expr<A, Identifier>) -> Option<&QualifiedName> {
     match expr {
         Expr::Variable(_, Identifier::Free(name)) => Some(name),
         Expr::InvokeBridge(_, bridge) => Some(&bridge.qualified_name),
@@ -1819,8 +1819,11 @@ where
         // chain: e.g. `a < b` becomes `if prim_lt a b then true else (if prim_eq a b then
         // false else false)`, and this collapses the inner `if prim_eq …` to `false`,
         // dropping the now-useless `prim_eq` (a real `val_eq` call) from the hot path.
-        // Conditions are pure Bool expressions here, so discarding `p` is sound.
-        Expr::If(_, ref ite) if trees_equal(&ite.consequent, &ite.alternate) => {
+        // A predicate can fail even when its result cannot affect the outcome.
+        Expr::If(_, ref ite)
+            if trees_equal(&ite.consequent, &ite.alternate)
+                && can_discard_predicate(&ite.predicate) =>
+        {
             let Expr::If(_, ite) = expr else {
                 unreachable!("guarded by the match arm")
             };
@@ -2412,6 +2415,23 @@ fn is_value<A>(expr: &Expr<A, Identifier>) -> bool {
         Expr::Ascription(_, ascription) => is_value(&ascription.ascribed_tree),
         _ => false,
     }
+}
+
+fn can_discard_predicate<A>(expr: &Expr<A, Identifier>) -> bool {
+    if let Expr::Apply(_, outer) = expr
+        && let Expr::Apply(_, inner) = &*outer.function
+        && let Some(name) = global_name(&inner.function)
+    {
+        return name.module.head == crate::ast::BUILTIN_MODULE_NAME
+            && name.module.tail.is_empty()
+            && matches!(
+                name.member.as_str(),
+                "prim_eq" | "prim_lt" | "prim_lte" | "prim_gt" | "prim_gte"
+            )
+            && is_value(&inner.argument)
+            && is_value(&outer.argument);
+    }
+    is_value(expr)
 }
 
 /// case-of-known-constructor and tuple-deconstruct. The scrutinee is a literal

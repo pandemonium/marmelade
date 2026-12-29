@@ -175,6 +175,11 @@ Value match_fail(void) {
     exit(1);
 }
 
+void integer_zero_divisor(const char *operation) {
+    fprintf(stderr, "runtime error: integer %s by zero\n", operation);
+    exit(1);
+}
+
 BINOP(builtin_add, prim_add);
 BINOP(builtin_sub, prim_sub);
 BINOP(builtin_mul, prim_mul);

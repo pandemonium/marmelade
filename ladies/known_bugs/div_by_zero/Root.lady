@@ -1,7 +1,5 @@
-(* Integer division by zero is not checked. `%` has the same problem. *)
-(* *)
-(* Expected: a graceful error (or a defined result). *)
-(* Actual:   prints a random number *)
+(* Regression guard: integer `/` and `%` with a zero divisor report a runtime error. *)
+(* Expected: `runtime error: integer division by zero` and exit status 1. *)
 
 start := λ_.
   print_endline "##TC"

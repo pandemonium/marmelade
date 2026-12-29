@@ -16,8 +16,7 @@ cargo run -q -p marmelade -- run ladies/known_bugs/library_name_capture
 ## Fix first
 
 1. `list_stack_overflow`: crashes on input of a normal size.
-2. `div_by_zero`: gives a random number.
-3. `premised_witness_method`: no generic type can be made `Hashable`.
+2. `premised_witness_method`: no generic type can be made `Hashable`.
 
 ## Open
 
@@ -71,7 +70,6 @@ held on broadly accessible compiler objects.
 
 | Folder | Bug | What happens |
 |--------|-----|--------------|
-| `div_by_zero` | `/` and `%` by zero are not checked. | A random number |
 | `premised_witness_method` | A witness with a premise, for a signature whose method has its own constraint: `Hashable α \|- Hashable (Box α)`. | Compiler panics in `discharge_constraints` (`src/typer.rs`) |
 
 ### Standard library
@@ -91,6 +89,8 @@ held on broadly accessible compiler objects.
 
 ## Fixed
 
+- **Integer division and remainder by zero** (`div_by_zero/`, kept as a guard) —
+  the C runtime now reports a runtime error and exits with status 1.
 - **Short-circuiting in inferred functions** (`strict_and_without_signature/`, kept
   as a guard) — `and` and `or` require operands whose type resolves to `Bool` or
   `Int` in the definition. Boolean uses short-circuit and integer uses evaluate
